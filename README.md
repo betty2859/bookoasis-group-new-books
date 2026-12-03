@@ -21,24 +21,59 @@
 
 ## 설치
 
-1. 이 저장소에서 **Code → Download ZIP**으로 받거나 `git clone`
-2. `group_new_books` 폴더를 BookOasis의 `plugins/metadata/` 아래에 복사
+**방법 1 - plugin_board로 설치 (권장)**
+[plugin_board](https://github.com/yume-script/plugin_board) 플러그인 목록(토픽 `bookoasis-plugin`)에서 **그룹별 신규 추가 도서**를 찾아 설치합니다. `plugins/metadata/group_new_books/`에 설치됩니다.
+
+**방법 2 - 직접 복사**
+1. **Code → Download ZIP**으로 받아 압축을 풀고, 폴더 이름을 `group_new_books`로 바꿉니다.
+2. 그 폴더를 BookOasis의 `plugins/metadata/` 아래에 복사합니다.
    ```
    plugins/metadata/group_new_books/group_new_books.py
    plugins/metadata/group_new_books/dashboard.js
    ...
    ```
-3. BookOasis 컨테이너 재시작
-4. 환경설정 → 플러그인 설정에서 **그룹별 신규 추가 도서** 활성화 → 설정 화면에서 줄 구성 후 저장
-5. 내 설정 → **홈 화면 플러그인 배치 모드** 켜기 → 홈 아래 **+ 위젯 추가**에서 추가
+3. BookOasis 컨테이너를 재시작합니다.
+
+**설치 후**
+1. 환경설정 → 플러그인 설정에서 **그룹별 신규 추가 도서** 활성화 → 설정 화면에서 줄 구성 후 저장
+2. 내 설정 → **홈 화면 플러그인 배치 모드** 켜기 → 홈 아래 **+ 위젯 추가**에서 추가
 
 ## 업데이트
 
-환경설정 → 플러그인 설정 → 그룹별 신규 추가 도서의 **업데이트** 버튼을 누르면, 이 저장소의 `group_new_books/VERSION`이 설치된 버전보다 높을 때만 파일을 받아 교체하고 다시 불러옵니다.
+- plugin_board의 업데이트 버튼, 또는
+- 환경설정 → 플러그인 설정 → 그룹별 신규 추가 도서의 **업데이트** 버튼: 이 저장소의 `VERSION`이 설치된 버전보다 높을 때만 파일을 받아 교체하고 다시 불러옵니다(`update_manifest`).
 
-## 문서
+## 관리자 설정
 
-자세한 설정 항목, 데이터 저장 위치, 동작 방식은 [group_new_books/README.md](group_new_books/README.md)를 보세요.
+환경설정 → 플러그인 설정 → 그룹별 신규 추가 도서
+
+- 그룹 목록에서 체크로 표시, 손잡이 드래그 또는 ▲▼로 순서, 오른쪽에서 그룹별 스타일 선택
+- 배치 / 기본 스타일 / 표시 기준(기간·권수) / 최근 N일 / 그룹당 최대 권수 / 제목 형식 / 배지 / 진행 막대 / 다 읽은 책 숨기기 / 사용자 설정 허용 / 캐시
+- **설정은 지금 보고 있는 세션(일반/성인/오디오북/영상)에 따로 저장됩니다.** 세션을 바꾼 뒤 같은 화면에서 저장하면 그 세션 설정이 됩니다. 세션 설정이 없으면 일반 세션 설정을 씁니다.
+- 이전 버전에서 그룹당 권수를 `0`(제한 없음)으로 저장했다면 '최근 7일, 최대 300권'으로 읽습니다.
+- 이전 버전(그룹 이름 입력) 설정은 설정 화면을 처음 열 때 체크 목록으로 옮겨집니다. 저장해야 새 방식으로 바뀝니다.
+
+## 구조
+
+| 파일 | 역할 |
+| :--- | :--- |
+| `group_new_books.py` | `home_widget`, `update_manifest`, `get_dashboard_data()`(그룹 → 카테고리 → 도서), `run_context_menu_action()`(위젯·설정 화면 RPC) |
+| `dashboard.html/css/js` | 홈 위젯 (Shadow DOM). 우클릭/카테고리 메뉴·ⓘ 팝업은 코어 스타일을 쓰려고 `document.body`에 띄움 |
+| `settings.html/css/js` | 관리자 설정 화면 (그룹 체크·드래그·그룹별 스타일) |
+
+- 위젯 ↔ 서버 통신은 코어의 컨텍스트 메뉴 액션 API(`/api/media/context-menu/book/plugins/action`)를 씁니다(샘플 플러그인과 같은 방식). 코어 도서 메뉴에는 항목을 추가하지 않습니다.
+  - `gnb.prefs.save` / `gnb.prefs.reset`: 사용자 "내 홈 설정" 저장/초기화
+  - `gnb.admin.load`: 설정 화면용 그룹 목록 + 현재 세션 설정 (관리자만)
+- 데이터 저장
+  - 관리자 설정: `settings.PLUGIN_CONFIG_group_new_books` (세션 DB별) - 줄 목록은 `GROUP_LAYOUT`, 그룹 줄에서 뺀 카테고리 ID는 `CATEGORY_EXCLUDE`
+  - 사용자 설정: 일반 DB `settings.PLUGIN_DATA_group_new_books_PREFS_<세션>_<사용자ID>`
+- 캐시: Redis(플러그인 네임스페이스), 스캔으로 새 도서가 잡히면 즉시 무효화. 즐겨찾기·진행률은 캐시하지 않음
+
+## 알려진 제약
+
+- 코어 `home_widget`은 플러그인당 위젯 1개라서 그룹 줄들은 위젯 하나 안에 있습니다. 코어 위젯끼리 드래그 재배치는 위젯 단위로 됩니다.
+- 우클릭 메뉴는 이 플러그인 자체 메뉴입니다(코어 도서 메뉴 전체는 아님).
+- 읽음/읽지 않음 표시는 카드에 보이는 대표 1권 기준입니다.
 
 ## 크레딧
 

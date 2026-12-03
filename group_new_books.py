@@ -159,7 +159,7 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
     update_manifest = {
         "enabled": True,
         "provider": "github-raw",
-        "raw_base_url": "https://raw.githubusercontent.com/betty2859/bookoasis-group-new-books/main/group_new_books",
+        "raw_base_url": "https://raw.githubusercontent.com/betty2859/bookoasis-group-new-books/main",
         "files": [
             "group_new_books.py", "__init__.py", "VERSION", "README.md",
             "dashboard.html", "dashboard.css", "dashboard.js",
