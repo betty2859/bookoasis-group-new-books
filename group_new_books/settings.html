@@ -1,0 +1,63 @@
+<div class="gnbs">
+  <div class="gnbs__session" data-role="gnbs-session">설정을 불러오는 중…</div>
+
+  <section class="gnbs__sec">
+    <h5>표시 방식</h5>
+    <div class="gnbs__grid">
+      <label class="gnbs__field">
+        <span>배치</span>
+        <select name="LAYOUT">
+          <option value="rows">그룹별 줄 (세로로 나열)</option>
+          <option value="tabs">그룹 탭 (한 줄에서 전환)</option>
+          <option value="cards">그룹 카드 그리드 (눌러서 펼침)</option>
+        </select>
+      </label>
+      <label class="gnbs__field">
+        <span>기본 스타일 (그룹에서 '기본'을 고르면 이 스타일)</span>
+        <select name="DEFAULT_STYLE" data-role="gnbs-default-style"></select>
+      </label>
+    </div>
+  </section>
+
+  <section class="gnbs__sec">
+    <h5>그룹 · 카테고리</h5>
+    <p class="gnbs__help">체크한 줄만 홈에 나옵니다. 손잡이를 끌거나 ▲▼로 순서를 바꾸고, 줄마다 스타일을 고르세요. 그룹의 '카테고리 N개 ▾'를 펼치면 카테고리마다 그룹 줄에 넣을지(빼면 숨김), 따로 한 줄로 꺼낼지 정할 수 있어요.</p>
+    <div class="gnbs__groups" data-role="gnbs-groups"></div>
+    <label class="gnbs__check"><input type="checkbox" name="NEW_GROUPS_SHOW"> 나중에 새로 만든 그룹·카테고리는 자동으로 표시 (기본 스타일)</label>
+    <input type="hidden" name="GROUP_LAYOUT" data-role="gnbs-layout-json">
+    <input type="hidden" name="CATEGORY_EXCLUDE" data-role="gnbs-exclude-json">
+  </section>
+
+  <section class="gnbs__sec">
+    <h5>내용</h5>
+    <div class="gnbs__grid">
+      <label class="gnbs__field">
+        <span>표시 기준</span>
+        <select name="LIMIT_MODE" data-role="gnbs-limit-mode">
+          <option value="days">기간 - 최근 N일 안에 추가된 책 모두</option>
+          <option value="count">권수 - 최근 추가 순으로 N권</option>
+        </select>
+      </label>
+      <label class="gnbs__field"><span data-role="gnbs-days-label">기간 (최근 N일)</span><input type="number" min="0" max="3650" name="RECENT_DAYS"></label>
+      <label class="gnbs__field"><span data-role="gnbs-cap-label">그룹당 최대 권수 (홈 속도 보호, 최대 1000)</span><input type="number" min="1" max="1000" name="PER_GROUP_LIMIT"></label>
+      <label class="gnbs__field"><span>줄 제목 형식 ({group} = 그룹 이름)</span><input type="text" name="TITLE_FORMAT" placeholder="{group} 신규 추가 도서"></label>
+      <label class="gnbs__field"><span>배지 기준 기간(일)</span><input type="number" min="1" max="365" name="BADGE_DAYS"></label>
+    </div>
+    <div class="gnbs__checks">
+      <label class="gnbs__check"><input type="checkbox" name="HIDE_EMPTY"> 신규 도서가 없는 그룹 숨기기</label>
+      <label class="gnbs__check"><input type="checkbox" name="SHOW_RECENT_BADGE"> 표지에 NEW / +N권 배지</label>
+      <label class="gnbs__check"><input type="checkbox" name="SHOW_PROGRESS"> 표지 아래 읽기 진행 막대</label>
+      <label class="gnbs__check"><input type="checkbox" name="HIDE_READ"> 다 읽은 책 숨기기 (사용자가 '내 홈 설정'에서 바꿀 수 있음)</label>
+    </div>
+  </section>
+
+  <section class="gnbs__sec">
+    <h5>사용자 · 성능</h5>
+    <div class="gnbs__checks">
+      <label class="gnbs__check"><input type="checkbox" name="ALLOW_USER_PREFS"> 사용자마다 '내 홈 설정'(그룹 숨기기·순서·스타일) 허용</label>
+    </div>
+    <div class="gnbs__grid">
+      <label class="gnbs__field"><span>캐시 시간(초, 0 = 캐시 안 함 · 스캔하면 자동 갱신)</span><input type="number" min="0" name="CACHE_TTL"></label>
+    </div>
+  </section>
+</div>
