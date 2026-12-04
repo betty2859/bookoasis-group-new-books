@@ -435,19 +435,26 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         core = self._core_version()
         ver = self._version_tuple(engine_ver)
         reason = ""
-        if engine == "sqlite":
+        missing = [t for t in targets if t.get("table") and not t.get("exists")]
+        core_managed = core is not None and core >= CORE_INDEX_VERSION
+        if not missing:
+            pass
+        elif engine == "sqlite":
             reason = ("SQLite는 인덱스를 만드는 동안 쓰기가 멈춰 스캔 저장 오류가 날 수 있어 여기서는 만들지 않습니다. "
-                      "BookOasis 3.2.4 업데이트 때 자동으로 만들어집니다.")
+                      "BookOasis 3.2.4 이상에서는 서버를 다시 시작하면 코어가 자동으로 만듭니다.")
         elif engine == "mysql":
             reason = "MySQL은 지원하지 않습니다(MariaDB 10.3 이상 전용)."
         elif engine != "mariadb":
             reason = "DB 종류를 확인하지 못했습니다."
         elif not ver or ver < (10, 3):
             reason = f"MariaDB 10.3 이상이 필요합니다(현재 {engine_ver})."
-        missing = [t for t in targets if t.get("table") and not t.get("exists")]
         can_create = not reason and bool(missing)
-        if not reason and not missing:
-            reason = "필요한 인덱스가 이미 있습니다."
+        if not missing:
+            reason = ("필요한 인덱스가 이미 있습니다" +
+                      (" (BookOasis 3.2.4부터 코어가 직접 관리합니다)." if core_managed else "."))
+        elif can_create and core_managed:
+            reason = ("코어가 시작할 때 만들지 못한 것 같습니다. 서버를 다시 시작하거나 아래 버튼으로 만들 수 있습니다 "
+                      "(같은 이름이라 코어와 겹치지 않습니다).")
         can_drop = (engine == "mariadb" and core is not None and core < CORE_INDEX_VERSION
                     and any(t.get("exists") and t.get("created_by_plugin") for t in targets))
         job = self._cget("indexjob") or {}
@@ -851,15 +858,18 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
     # ---------------------------------------------------------------- 카테고리별 조회
     def _query_libraries(self, db_type, lib_ids, cfg):
         """카테고리마다 최근 추가 순 시리즈 대표 목록. 카테고리 하나씩 짧은 쿼리로(인덱스 library_id 사용)."""
-        per_group, since, _mode, _days = self._limits(cfg)
+        per_group, since, _mode, days = self._limits(cfg)
         fetch_n = min(per_group * 2, MAX_CAP * 2)
         gw = self.get_db_gateway(db_type)
+        if since:  # created_at은 DB 시계(SQLite는 UTC)로 기록되므로 기준 시각도 DB 시계로
+            since = self._db_cutoff(gw, days) or since
         struct = self._structure(db_type)
         labels = struct.get("labels") or {}
         badge_days = _to_int(cfg.get("BADGE_DAYS"), 7, 1, 365)
         badge_cutoff = None
         if _to_bool(cfg.get("SHOW_RECENT_BADGE"), True):
-            badge_cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - badge_days * 86400))
+            badge_cutoff = (self._db_cutoff(gw, badge_days) or
+                            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - badge_days * 86400)))
         adult_keywords = None
         level_fn = None
         if db_type in ("general", "adult"):
@@ -1278,6 +1288,28 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         for item in out:
             item.pop("_rank", None)
         return out
+
+    @staticmethod
+    def _db_cutoff(gw, days):
+        """DB 시계 기준 'N일 전' 시각 문자열 (코어와 같은 방식: SQLite datetime('now'), MariaDB NOW()).
+        created_at 기본값이 CURRENT_TIMESTAMP라 SQLite는 UTC로 저장된다 - 파이썬 시계(TZ=Asia/Seoul 등)로
+        자르면 기간이 몇 시간 어긋난다. 실패하면 None (호출 쪽이 파이썬 시계로 대신한다)."""
+        days = int(days)
+        engine = getattr(gw, "_engine", None)
+        tries = []
+        if engine not in ("mariadb", "mysql"):
+            tries.append(("SELECT datetime('now', ?) AS c", (f"-{days} days",)))
+        if engine != "sqlite":
+            tries.append(("SELECT NOW() - INTERVAL ? DAY AS c", (days,)))
+        for sql, params in tries:
+            try:
+                rows = gw.fetch_all(sql, params)
+                value = _row(rows[0], "c", 0) if rows else None
+                if value:
+                    return str(value)[:19]
+            except Exception:
+                continue
+        return None
 
     def _annotate_badges(self, gw, db_type, books, cutoff, days):
         """코어 목록 카드와 같은 규칙의 최근 추가 배지.

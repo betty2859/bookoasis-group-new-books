@@ -100,6 +100,7 @@
 
 설정 화면 → 사용자 · 속도 → **빠른 조회 인덱스**에서 인덱스가 없을 때만 **인덱스 만들기** 버튼이 보입니다.
 BookOasis 3.2.4가 같은 이름(`idx_books_library_created`)으로 만드는 인덱스라, 나중에 업데이트해도 중복되지 않습니다.
+**3.2.4 이상에서는 코어가 서버 시작 때 직접 만들고 관리하므로 이 버튼은 보통 필요 없습니다**(코어가 만들지 못한 경우에만 생성 버튼이 보입니다).
 
 안전장치
 - 관리자만, 확인 창을 거친 요청만 실행합니다. 대상 DB(일반·성인)와 SQL은 코드에 고정돼 있고 요청 값은 SQL에 들어가지 않습니다.
@@ -107,7 +108,7 @@ BookOasis 3.2.4가 같은 이름(`idx_books_library_created`)으로 만드는 �
 - `NOWAIT`: 다른 작업이 테이블을 잡고 있으면 기다리지 않고 바로 미룹니다. 기다리면 뒤에 오는 조회가 줄을 서서 멈추기 때문입니다. 3초 간격으로 최대 5번 다시 시도합니다.
 - `SET STATEMENT lock_wait_timeout=2`: 마무리 단계 대기도 2초로 제한합니다(이 문장에만 적용, DB 연결 설정은 그대로).
 - 뒤에서 하나씩만 실행하고, 화면은 진행 상황을 보여 줍니다.
-- **SQLite에서는 만들지 않습니다.** 만드는 동안 쓰기가 멈춰 스캔 저장 오류가 날 수 있습니다. 3.2.4 업데이트를 기다리세요.
+- **SQLite에서는 만들지 않습니다.** 만드는 동안 쓰기가 멈춰 스캔 저장 오류가 날 수 있습니다. 3.2.4 이상에서는 서버를 다시 시작하면 코어가 만듭니다.
 - MariaDB 10.3 미만, MySQL은 지원하지 않습니다.
 - **제거**는 이 플러그인이 만든 인덱스이고 코어가 3.2.4 미만일 때만 보입니다(코어가 쓰는 인덱스를 지우지 않게).
 - 검증: 실제 MariaDB 10.11에서 6만 권 생성 0.08초, 잠금 충돌 중 다른 조회 지연 최대 0.011초, 잠금이 풀린 뒤 자동 재시도로 생성.
@@ -117,6 +118,10 @@ BookOasis 3.2.4가 같은 이름(`idx_books_library_created`)으로 만드는 �
 CREATE INDEX IF NOT EXISTS idx_books_library_created ON media_general.books (library_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_books_library_created ON media_adult.books (library_id, created_at);
 ```
+
+## 기간 기준 시각 (v0.6.4+)
+
+'최근 N일'과 NEW/+N권 배지는 **DB 시계**를 기준으로 자릅니다(코어와 같은 방식). 책의 추가 시각은 DB 기본값(`CURRENT_TIMESTAMP`)으로 기록되는데 SQLite는 항상 UTC라, 컨테이너에 `TZ=Asia/Seoul`을 준 경우 예전 버전은 기간이 9시간 짧게 잘렸습니다.
 
 ## 알려진 제약
 
