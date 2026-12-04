@@ -678,11 +678,12 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         있을 때만 '조금 읽고 모자라면 더 읽기'를 쓴다 - 없으면 읽을 때마다 카테고리 전체를 정렬해서 오히려 느려진다."""
         if db_type in ("audiobook", "video"):
             return False
-        for sql, params in (
-            ("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", (FAST_INDEX,)),
-            ("SELECT index_name FROM information_schema.statistics "
-             "WHERE table_schema = DATABASE() AND table_name = 'books' AND index_name = ?", (FAST_INDEX,)),
-        ):
+        sqlite_q = ("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", (FAST_INDEX,))
+        maria_q = ("SELECT index_name FROM information_schema.statistics "
+                   "WHERE table_schema = DATABASE() AND table_name = 'books' AND index_name = ?", (FAST_INDEX,))
+        engine = getattr(gw, "_engine", None)  # 코어 게이트웨이가 알면 맞는 쿼리만 (오류 로그 방지)
+        order = (sqlite_q,) if engine == "sqlite" else ((maria_q,) if engine in ("mariadb", "mysql") else (sqlite_q, maria_q))
+        for sql, params in order:
             try:
                 if gw.fetch_all(sql, params):
                     return True

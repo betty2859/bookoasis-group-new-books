@@ -16,6 +16,16 @@ button { font: inherit; }
 .gnb__title > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gnb__title:hover > span { text-decoration: underline; text-underline-offset: 4px; text-decoration-color: var(--app-accent, #3b82f6); }
 .gnb__title .gnb__chev { width: 0.85em; height: 0.85em; margin-left: 4px; color: var(--app-text-muted, #9ca3af); flex: none; }
+.gnb__head-left { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.gnb__more {
+  flex: none; width: 26px; height: 26px; padding: 0; border-radius: 6px; border: 0; background: transparent; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; color: var(--app-text-muted, #9ca3af);
+  opacity: 0.55; transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.gnb__more svg { width: 16px; height: 16px; }
+.gnb__head:hover .gnb__more, .gnb__more:focus-visible, .gnb__more[aria-expanded="true"] { opacity: 1; }
+.gnb__more:hover { background: var(--app-bg-card, #1f2937); color: var(--app-text-primary, #e5e7eb); }
+@media (hover: none) { .gnb__more { opacity: 1; } }
 .gnb__icon { width: 1em; height: 1em; flex: none; margin-right: var(--app-space-2, 0.5rem); color: var(--app-accent, #3b82f6); }
 .gnb__nav { display: flex; gap: 0.5rem; align-items: center; flex: none; }
 .gnb__arrow {
