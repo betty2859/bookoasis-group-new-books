@@ -286,6 +286,7 @@ function showStatus(st, extra) {
   if (st.building) parts.push('지금 갱신 중');
   if (st.pending) parts.push('반영 대기 카테고리 ' + st.pending + '개');
   if (st.redis === false) parts.push('Redis 없음(서버 메모리 캐시 사용)');
+  if (st.fast_index !== undefined) parts.push(st.fast_index ? '빠른 조회 인덱스 사용 중(3.2.4+)' : '빠른 조회 인덱스 없음(코어 3.2.4 이전 - 기존 방식)');
   if (st.fails) parts.push('연속 실패 ' + st.fails + '회: ' + (st.last_error || ''));
   if (extra) parts.push(extra);
   statusText.textContent = parts.join(' · ');

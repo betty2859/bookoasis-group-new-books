@@ -37,6 +37,8 @@ STRUCT_TTL = 60             # 그룹·카테고리 구조 캐시 (초)
 LIB_TTL = 86400             # 카테고리별 목록 보관 시간 - 갱신 판단은 CACHE_TTL/스캔 표시로 따로 한다
 MEM_TTL = 60                # 프로세스 메모리 캐시 (Redis가 없어도 동작하게)
 FAIL_ALERT = 3              # 연속 실패 횟수가 이만큼이면 관리자 알림 카드
+FAST_INDEX = "idx_books_library_created"   # BookOasis 3.2.4+ books(library_id, created_at)
+FAST_FIRST = 3              # 인덱스가 있으면 먼저 대표 수의 3배만 읽고, 모자라면 창 전체를 읽는다
 
 
 def _chunks(seq, n=IN_CHUNK):
@@ -432,9 +434,28 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
             code = l["content_kind"]
             kind = kinds.get(code) or (code if code and code != "unspecified" else "미지정")
             labels[str(l["id"])] = f"{l['name']} · {kind}"
-        struct = {"groups": groups, "libs": libs, "labels": labels}
+        struct = {"groups": groups, "libs": libs, "labels": labels,
+                  "fast_index": self._has_fast_index(gw, db_type)}
         self._cset(key, struct, STRUCT_TTL)
         return struct
+
+    @staticmethod
+    def _has_fast_index(gw, db_type):
+        """BookOasis 3.2.4+의 books(library_id, created_at) 인덱스가 있는지.
+        있을 때만 '조금 읽고 모자라면 더 읽기'를 쓴다 - 없으면 읽을 때마다 카테고리 전체를 정렬해서 오히려 느려진다."""
+        if db_type in ("audiobook", "video"):
+            return False
+        for sql, params in (
+            ("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", (FAST_INDEX,)),
+            ("SELECT index_name FROM information_schema.statistics "
+             "WHERE table_schema = DATABASE() AND table_name = 'books' AND index_name = ?", (FAST_INDEX,)),
+        ):
+            try:
+                if gw.fetch_all(sql, params):
+                    return True
+            except Exception:
+                continue
+        return False
 
     # ---------------------------------------------------------------- 바뀐 카테고리 표시
     def _mark_dirty(self, db_type, lib_ids):
@@ -583,6 +604,7 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
             "pending": len(pending),
             "building": bool(_RUNNING.get(db_type)),
             "redis": self._redis_ok(),
+            "fast_index": bool((struct or self._structure(db_type)).get("fast_index")),
         }
 
     def _redis_ok(self):
@@ -615,7 +637,7 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
                 print(f"[group_new_books] content rating unavailable: {e}")
         out = {}
         for lib in lib_ids:
-            books = self._recent_books(gw, db_type, lib, fetch_n, since)
+            books = self._recent_books(gw, db_type, lib, fetch_n, since, fast=struct.get("fast_index"))
             for b in books:
                 b["category"] = labels.get(str(lib), "")
                 if level_fn is not None:
@@ -628,7 +650,7 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
             out[lib] = books
         return out
 
-    def _recent_books(self, gw, db_type, lib_id, limit, since):
+    def _recent_books(self, gw, db_type, lib_id, limit, since, fast=False):
         params = [lib_id]
         since_sql = ""
         if since:
@@ -662,37 +684,10 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
                 })
             return out
 
-        rows = gw.fetch_all(
-            f"""
-            SELECT x.id, x.library_id, x.title, x.title_alias, x.series_name, x.series_alias,
-                   x.cover_image, x.cover_updated_at, x.file_format, x.total_pages, x.created_at,
-                   x.books_lv, x.genre, x.tags
-            FROM (
-                SELECT r.*,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY
-                               CASE WHEN r.series_name IS NULL OR r.series_name = '' THEN r.id ELSE NULL END,
-                               CASE WHEN r.series_name IS NULL OR r.series_name = '' THEN NULL ELSE r.series_name END
-                           ORDER BY r.created_at DESC, r.id DESC
-                       ) AS series_rank
-                FROM (
-                    SELECT b.id, b.library_id, b.title, b.title_alias, b.series_name, b.series_alias,
-                           b.cover_image, b.cover_updated_at, b.file_format, b.total_pages, b.created_at,
-                           b.books_lv, b.genre, b.tags
-                    FROM books b
-                    WHERE COALESCE(b.is_deleted, 0) = 0
-                      AND b.library_id = ?{since_sql.format(a='b')}
-                    ORDER BY b.created_at DESC, b.id DESC
-                    LIMIT {int(window)}
-                ) r
-            ) x
-            WHERE x.series_rank = 1
-            ORDER BY x.created_at DESC, x.id DESC
-            LIMIT ?
-            """,
-            tuple(params + [limit]),
-        ) or []
-
+        if fast:
+            rows = self._recent_rows_fast(gw, lib_id, limit, since, since_sql, window)
+        else:
+            rows = self._recent_rows_window(gw, lib_id, limit, params, since_sql, window)
         out = []
         for r in rows:
             series = _row(r, "series_name") or ""
@@ -710,6 +705,71 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
                 "_books_lv": _row(r, "books_lv"), "_genre": _row(r, "genre"), "_tags": _row(r, "tags"),
             })
         return out
+
+    _BOOK_COLS = ("b.id, b.library_id, b.title, b.title_alias, b.series_name, b.series_alias, "
+                  "b.cover_image, b.cover_updated_at, b.file_format, b.total_pages, b.created_at, "
+                  "b.books_lv, b.genre, b.tags")
+
+    def _recent_rows_fast(self, gw, lib_id, limit, since, since_sql, window):
+        """3.2.4+ 인덱스용: 코어 권장 모양(카테고리 하나, ORDER BY created_at DESC, id DESC, 정렬 키를 감싸지 않음)으로
+        앞에서 조금만 읽고 시리즈 대표를 파이썬에서 고른다. 모자라면 창 크기만큼 한 번 더 읽는다."""
+        def read(n):
+            params = [lib_id] + ([since] if since else []) + [int(n)]
+            return gw.fetch_all(
+                f"SELECT {self._BOOK_COLS} FROM books b "
+                f"WHERE b.library_id = ? AND COALESCE(b.is_deleted, 0) = 0{since_sql.format(a='b')} "
+                f"ORDER BY b.created_at DESC, b.id DESC LIMIT ?",
+                tuple(params)) or []
+
+        def pick(rows):
+            seen, out = set(), []
+            for r in rows:
+                series = _row(r, "series_name") or ""
+                key = ("s", series) if series else ("b", _row(r, "id"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(r)
+                if len(out) >= limit:
+                    break
+            return out
+
+        first = max(limit * FAST_FIRST, 30)
+        rows = read(min(first, window))
+        picked = pick(rows)
+        if len(picked) < limit and len(rows) == min(first, window) and window > first:
+            picked = pick(read(window))
+        return picked
+
+    def _recent_rows_window(self, gw, lib_id, limit, params, since_sql, window):
+        """인덱스가 없을 때(3.2.3 이하): 한 번의 쿼리로 창 안에서 시리즈 대표를 고른다."""
+        return gw.fetch_all(
+            f"""
+            SELECT x.id, x.library_id, x.title, x.title_alias, x.series_name, x.series_alias,
+                   x.cover_image, x.cover_updated_at, x.file_format, x.total_pages, x.created_at,
+                   x.books_lv, x.genre, x.tags
+            FROM (
+                SELECT r.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY
+                               CASE WHEN r.series_name IS NULL OR r.series_name = '' THEN r.id ELSE NULL END,
+                               CASE WHEN r.series_name IS NULL OR r.series_name = '' THEN NULL ELSE r.series_name END
+                           ORDER BY r.created_at DESC, r.id DESC
+                       ) AS series_rank
+                FROM (
+                    SELECT {self._BOOK_COLS}
+                    FROM books b
+                    WHERE b.library_id = ? AND COALESCE(b.is_deleted, 0) = 0{since_sql.format(a='b')}
+                    ORDER BY b.created_at DESC, b.id DESC
+                    LIMIT {int(window)}
+                ) r
+            ) x
+            WHERE x.series_rank = 1
+            ORDER BY x.created_at DESC, x.id DESC
+            LIMIT ?
+            """,
+            tuple(params + [limit]),
+        ) or []
 
     # ---------------------------------------------------------------- 사용자별 거르기 (캐시 안 함)
     def _apply_user_state(self, db_type, items, user_id, role, cfg, prefs, per_group):
