@@ -254,6 +254,7 @@ async function load() {
     try { excluded = new Set((JSON.parse(cfg.CATEGORY_EXCLUDE || '[]') || []).map(String)); } catch (e) { excluded = new Set(); }
     rows = buildRows(json.groups || [], cfg);
     draw();
+    showStatus(json.status);
     sessionEl.replaceChildren();
     sessionEl.appendChild(document.createTextNode('지금 '));
     sessionEl.appendChild(el('b', null, SESSION_LABEL[session] || session));
@@ -264,6 +265,50 @@ async function load() {
       ' (플러그인을 먼저 활성화하고 서버를 재시작했는지 확인하세요)'));
     Object.keys(config || {}).forEach(function (k) { if (k !== 'GROUP_LAYOUT' && k !== 'CATEGORY_EXCLUDE') setVal(k, config[k]); });
   }
+}
+
+// ---------- 갱신 상태 / 지금 갱신 ----------
+var statusBox = root.querySelector('[data-role="gnbs-status"]');
+var statusText = root.querySelector('[data-role="gnbs-status-text"]');
+var refreshBtn = root.querySelector('[data-role="gnbs-refresh"]');
+function ago(ts) {
+  if (!ts) return '아직 없음';
+  var s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  if (s < 60) return s + '초 전';
+  if (s < 3600) return Math.round(s / 60) + '분 전';
+  return Math.round(s / 3600) + '시간 전';
+}
+function showStatus(st, extra) {
+  if (!statusText) return;
+  st = st || {};
+  var parts = ['마지막 갱신 ' + ago(st.last_build)];
+  if (st.last_elapsed !== undefined && st.last_elapsed !== null) parts.push(st.last_elapsed + '초 걸림');
+  if (st.building) parts.push('지금 갱신 중');
+  if (st.pending) parts.push('반영 대기 카테고리 ' + st.pending + '개');
+  if (st.redis === false) parts.push('Redis 없음(서버 메모리 캐시 사용)');
+  if (st.fails) parts.push('연속 실패 ' + st.fails + '회: ' + (st.last_error || ''));
+  if (extra) parts.push(extra);
+  statusText.textContent = parts.join(' · ');
+  statusBox.classList.toggle('is-bad', !!st.fails);
+}
+if (refreshBtn) {
+  refreshBtn.addEventListener('click', async function () {
+    refreshBtn.disabled = true;
+    statusText.textContent = '모든 카테고리를 다시 계산하는 중…';
+    try {
+      var res = await fetch('/api/media/context-menu/book/plugins/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: session, plugin_id: pluginId, action_id: 'gnb.admin.refresh', context: {} }),
+      });
+      var json = await res.json();
+      if (!json || !json.success) throw new Error((json && json.error) || '갱신 실패');
+      showStatus(json.status, '카테고리 ' + json.rebuilt + '개 갱신 완료');
+    } catch (err) {
+      statusText.textContent = '갱신하지 못했습니다: ' + err.message;
+    }
+    refreshBtn.disabled = false;
+  });
 }
 
 function syncLimitLabels() {

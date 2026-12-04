@@ -57,3 +57,12 @@
 .gnbs__subempty { font-size: 0.76rem; color: var(--app-text-muted); padding: 4px; }
 .gnbs__subtools { display: flex; gap: 6px; margin-top: 4px; }
 .gnbs__subtools button { font-size: 0.72rem; padding: 2px 8px; border-radius: 4px; cursor: pointer; border: 1px solid rgba(var(--app-panel-border-rgb), 0.2); background: transparent; color: var(--app-text-secondary); }
+.gnbs__status { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 0.9rem; padding: 0.55rem 0.8rem;
+  border-radius: 6px; background: rgba(var(--app-panel-rgb), 0.5); border: 1px solid rgba(var(--app-panel-border-rgb), 0.1);
+  color: var(--app-text-secondary); font-size: 0.8rem; }
+.gnbs__status.is-bad { border-color: rgba(244, 63, 94, 0.45); }
+.gnbs__status span { flex: 1; min-width: 0; }
+.gnbs__btn { padding: 0.35rem 0.8rem; border-radius: 6px; cursor: pointer; font-size: 0.78rem;
+  border: 1px solid rgba(var(--app-panel-border-rgb), 0.2); background: transparent; color: var(--app-text-primary); }
+.gnbs__btn:hover { border-color: var(--app-accent); }
+.gnbs__btn:disabled { opacity: 0.5; cursor: progress; }

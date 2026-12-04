@@ -48,16 +48,24 @@
       <label class="gnbs__check"><input type="checkbox" name="SHOW_RECENT_BADGE"> 표지에 NEW / +N권 배지</label>
       <label class="gnbs__check"><input type="checkbox" name="SHOW_PROGRESS"> 표지 아래 읽기 진행 막대</label>
       <label class="gnbs__check"><input type="checkbox" name="HIDE_READ"> 다 읽은 책 숨기기 (사용자가 '내 홈 설정'에서 바꿀 수 있음)</label>
+      <label class="gnbs__check"><input type="checkbox" name="RATING_FILTER"> 계정의 열람 등급보다 높은 책은 홈에서 숨기기 (권장 - 북오아시스 기본 목록은 등급과 상관없이 표지를 보여 줌)</label>
     </div>
   </section>
 
   <section class="gnbs__sec">
-    <h5>사용자 · 성능</h5>
+    <h5>사용자 · 속도</h5>
     <div class="gnbs__checks">
       <label class="gnbs__check"><input type="checkbox" name="ALLOW_USER_PREFS"> 사용자마다 '내 홈 설정'(그룹 숨기기·순서·스타일) 허용</label>
     </div>
+    <p class="gnbs__help">홈은 미리 계산해 둔 목록을 바로 보여 주고, 오래됐거나 스캔으로 바뀐 카테고리만 뒤에서 다시 계산합니다.</p>
     <div class="gnbs__grid">
-      <label class="gnbs__field"><span>캐시 시간(초, 0 = 캐시 안 함 · 스캔하면 자동 갱신)</span><input type="number" min="0" name="CACHE_TTL"></label>
+      <label class="gnbs__field"><span>자동 갱신 간격(초, 기본 300 · 0 = 캐시 없이 매번 계산)</span><input type="number" min="0" name="CACHE_TTL"></label>
+      <label class="gnbs__field"><span>스캔 변경 묶음 간격(초, 기본 30 · 이 간격에 한 번만 다시 계산)</span><input type="number" min="0" max="3600" name="REFRESH_DELAY"></label>
+      <label class="gnbs__field"><span>열린 홈 자동 새로고침(초, 기본 120 · 0 = 끔)</span><input type="number" min="0" max="3600" name="AUTO_REFRESH"></label>
+    </div>
+    <div class="gnbs__status" data-role="gnbs-status">
+      <span data-role="gnbs-status-text">갱신 상태를 불러오는 중…</span>
+      <button type="button" class="gnbs__btn" data-role="gnbs-refresh">지금 갱신</button>
     </div>
   </section>
 </div>

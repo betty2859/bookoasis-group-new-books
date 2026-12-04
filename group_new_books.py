@@ -7,11 +7,14 @@
 - 사용자: 위젯 아래 "내 홈 설정"에서 그룹 숨기기/순서/스타일/읽은 책 숨기기를 자기 계정에만 적용한다.
 - 일반 사용자는 권한이 있는 카테고리(user_category_permissions)의 도서만 본다.
 - 같은 시리즈는 가장 최근에 추가된 1권만 대표로 보여준다 (코어 "신규 추가 도서"와 같은 규칙).
+- 속도: 카테고리별 최신 목록을 모든 사용자가 같이 쓰는 캐시에 두고, 스캔으로 바뀐 카테고리만
+  뒤에서 묶어서 다시 계산한다(먼저 보여주고 나중에 갱신). 권한·등급·개인 설정은 응답 직전에 거른다.
 
 계약: docs/guide_plugins.md §5-1 home_widget(+dashboard.html/css/js), §6 run_context_menu_action(위젯↔서버 RPC).
 """
 import hashlib
 import json
+import threading
 import time
 
 from plugins.metadata.base import BaseMetadataProvider
@@ -30,6 +33,10 @@ ZERO_CAP = 300              # 이전 버전에서 "0 = 제한 없음"으로 저�
 DEFAULT_DAYS = 7            # 기간 기준의 기본값 (코어 NEW 배지 기간과 같음)
 CAT_PREFIX = "c:"           # 그룹에 속하지 않은 카테고리 하나를 한 줄로 쓰는 키
 IN_CHUNK = 500              # SQLite 변수 개수 제한(오래된 버전 999개)을 피하려고 IN 목록을 나눈다
+STRUCT_TTL = 60             # 그룹·카테고리 구조 캐시 (초)
+LIB_TTL = 86400             # 카테고리별 목록 보관 시간 - 갱신 판단은 CACHE_TTL/스캔 표시로 따로 한다
+MEM_TTL = 60                # 프로세스 메모리 캐시 (Redis가 없어도 동작하게)
+FAIL_ALERT = 3              # 연속 실패 횟수가 이만큼이면 관리자 알림 카드
 
 
 def _chunks(seq, n=IN_CHUNK):
@@ -37,6 +44,40 @@ def _chunks(seq, n=IN_CHUNK):
     for i in range(0, len(seq), n):
         yield seq[i:i + n]
 READ_PERCENT = 95           # 코어 BOOK_COMPLETE_PERCENT 기본값
+
+
+class _MemCache:
+    """프로세스 안 짧은 캐시. Redis가 없거나 느릴 때도 홈이 매번 DB를 치지 않게 한다."""
+
+    def __init__(self):
+        self._data = {}
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            hit = self._data.get(key)
+            if not hit:
+                return None
+            if hit[0] < time.time():
+                self._data.pop(key, None)
+                return None
+            return hit[1]
+
+    def set(self, key, value, ttl):
+        with self._lock:
+            if len(self._data) > 5000:  # 넘치면 만료된 것부터 정리
+                now = time.time()
+                self._data = {k: v for k, v in self._data.items() if v[0] >= now}
+            self._data[key] = (time.time() + max(1, int(ttl or MEM_TTL)), value)
+
+    def delete(self, key):
+        with self._lock:
+            self._data.pop(key, None)
+
+
+_MEM = _MemCache()
+_LOCK = threading.Lock()
+_RUNNING = {}
 
 STYLES = {
     "row": "기본 줄",
@@ -140,7 +181,10 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         {"key": "SHOW_PROGRESS", "label": "읽기 진행 막대", "type": "checkbox", "default": True},
         {"key": "HIDE_READ", "label": "다 읽은 책 숨기기(기본값)", "type": "checkbox", "default": False},
         {"key": "ALLOW_USER_PREFS", "label": "사용자별 '내 홈 설정' 허용", "type": "checkbox", "default": True},
-        {"key": "CACHE_TTL", "label": "캐시 시간(초)", "type": "number", "default": 300},
+        {"key": "RATING_FILTER", "label": "내 등급보다 높은 책은 홈에서 숨기기", "type": "checkbox", "default": True},
+        {"key": "CACHE_TTL", "label": "자동 갱신 간격(초)", "type": "number", "default": 300},
+        {"key": "REFRESH_DELAY", "label": "스캔 변경 묶음 간격(초)", "type": "number", "default": 30},
+        {"key": "AUTO_REFRESH", "label": "열린 홈 자동 새로고침(초)", "type": "number", "default": 120},
     ]
 
     home_widget = {
@@ -170,7 +214,7 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         "show_sample_update_button": True,
     }
 
-    # ---------------------------------------------------------------- 필수 계약
+    # ================================================================ 필수 계약
     def search(self, db_type, query):
         return []
 
@@ -180,15 +224,18 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
     def get_context_menu_items(self, db_type, context):
         return []  # 코어 도서 메뉴에는 아무것도 추가하지 않는다 (액션 API만 위젯 RPC로 사용)
 
-    # ---------------------------------------------------------------- 스캔 후크: 캐시 즉시 무효화
+    # ================================================================ 스캔 후크: 바뀐 카테고리 표시만 (가볍게)
     def on_scan_new_books_detected(self, db_type, payload):
-        self._bump_generation(db_type)
-        return {"success": True, "message": "group_new_books cache invalidated"}
+        """스캐너가 새 책을 찾을 때마다 불린다. 여기서는 DB를 다시 읽지 않고
+        '이 카테고리가 바뀌었다'는 표시만 남긴다. 실제 재계산은 홈 요청 때 묶어서(REFRESH_DELAY)
+        뒤에서 한 번만 한다 - 스캔이 계속 돌아도 DB 부하가 스캔 횟수만큼 늘지 않는다."""
+        db_type = db_type or "general"
+        payload = payload if isinstance(payload, dict) else {}
+        lib_id = payload.get("library_id")
+        self._mark_dirty(db_type, [lib_id] if lib_id not in (None, "") else ["*"])
+        return {"success": True, "message": "group_new_books: marked dirty"}
 
-    def _bump_generation(self, db_type):
-        self.cache_set(f"gen:{db_type or 'general'}", str(time.time()))
-
-    # ---------------------------------------------------------------- 위젯 ↔ 서버 RPC
+    # ================================================================ 위젯 ↔ 서버 RPC
     def run_context_menu_action(self, db_type, action_id, context):
         db_type = db_type or "general"
         user_id, role = self._current_user()
@@ -211,28 +258,40 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         if action_id == "gnb.admin.load":
             if role != "admin":
                 return {"success": False, "error": "관리자만 사용할 수 있습니다."}
-            gw = self.get_db_gateway(db_type)
-            groups = self._load_groups(gw)
-            libs = self._load_libraries(gw)
+            struct = self._structure(db_type)
+            groups, libs = struct["groups"], struct["libs"]
             group_ids = {g["id"] for g in groups}
             counts = {}
-            for r in libs:
-                gid = _row(r, "group_id", 1)
-                key = str(gid) if gid in group_ids else UNGROUPED_KEY
+            for l in libs:
+                key = str(l["group_id"]) if l["group_id"] in group_ids else UNGROUPED_KEY
                 counts[key] = counts.get(key, 0) + 1
-            available = []
-            for u in self._units(groups, libs):
-                available.append(dict(u, categories=counts.get(u["key"], 0) if u["kind"] == "group" else 1))
-            # 미분류(묶음)의 카테고리 = 그룹 없는 카테고리 (설정 화면에서 펼쳐 보기용)
+            available = [dict(u, categories=counts.get(u["key"], 0) if u["kind"] == "group" else 1)
+                         for u in self._units(groups, libs)]
             available.append({"key": UNGROUPED_KEY, "name": "미분류 (그룹 없는 카테고리 묶음)", "color": "",
                               "kind": "ungrouped", "categories": counts.get(UNGROUPED_KEY, 0)})
             return {"success": True, "db_type": db_type, "groups": available,
-                    "config": self._config(db_type), "styles": STYLES, "layouts": LAYOUTS}
+                    "config": self._config(db_type), "styles": STYLES, "layouts": LAYOUTS,
+                    "status": self._status_view(db_type, struct)}
+
+        if action_id == "gnb.admin.refresh":  # 설정 화면 "지금 갱신"
+            if role != "admin":
+                return {"success": False, "error": "관리자만 사용할 수 있습니다."}
+            started = time.time()
+            self._cdel(f"struct:{db_type}")
+            struct = self._structure(db_type)
+            cfg = self._config(db_type)
+            n = self._build_libraries(db_type, [l["id"] for l in struct["libs"]], cfg, record_status=True)
+            return {"success": True, "rebuilt": n, "elapsed": round(time.time() - started, 2),
+                    "status": self._status_view(db_type, struct)}
 
         return {"success": False, "error": f"알 수 없는 동작입니다: {action_id}"}
 
-    # ---------------------------------------------------------------- 홈 위젯 데이터
+    # ================================================================ 홈 위젯 데이터
     def get_dashboard_data(self, db_type, limit=20):
+        """1) 구조(그룹/카테고리)와 카테고리별 최신 목록은 모든 사용자가 같이 쓰는 캐시에서 읽는다.
+        2) 오래됐거나 스캔으로 바뀐 카테고리는 이전 목록을 그대로 보여 주고 뒤에서 한 번만 다시 계산한다.
+        3) 권한/등급/개인 설정/즐겨찾기/진행률/삭제 여부는 응답 직전에 사용자마다 거른다
+           (사용자별 결과는 캐시에 넣지 않는다 - 공유 캐시로 권한이 새지 않게)."""
         db_type = db_type or "general"
         user_id, role = self._current_user()
         if user_id is None and role != "admin":
@@ -241,29 +300,506 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         cfg = self._config(db_type)
         allow_prefs = _to_bool(cfg.get("ALLOW_USER_PREFS"), True)
         prefs = self._load_prefs(db_type, user_id) if (allow_prefs and user_id is not None) else {}
-        per_group, _since, _mode, _days = self._limits(cfg, limit)
-        ttl = _to_int(cfg.get("CACHE_TTL"), 300, 0, 86400)
+        per_group, _since, limit_mode, recent_days = self._limits(cfg, limit)
 
-        cache_key = None
-        items = None
-        if ttl > 0:
-            gen = self.cache_get(f"gen:{db_type}") or "0"
-            cache_key = f"v3:{db_type}:{user_id}:{role}:{per_group}:{gen}:{_hash(cfg)}:{_hash(prefs)}"
-            cached = self.cache_get(cache_key)
-            if cached:
-                try:
-                    items = json.loads(cached)
-                except ValueError:
-                    items = None
-        if items is None:
-            items = self._build(db_type, user_id, role, cfg, prefs, per_group)
-            if cache_key:
-                self.cache_set(cache_key, json.dumps(items, ensure_ascii=False, default=str), ttl=ttl)
+        struct = self._structure(db_type)
+        groups, libs = struct["groups"], struct["libs"]
+        group_ids = {g["id"] for g in groups}
 
-        # 사용자가 바로 바꾸는 값(즐겨찾기/진행률)은 캐시하지 않고 매번 덧입힌다
-        self._apply_user_state(db_type, items, user_id, cfg, prefs, per_group)
+        allowed = None
+        if role != "admin":
+            gw = self.get_db_gateway(db_type)
+            rows = gw.fetch_all(
+                "SELECT library_id FROM user_category_permissions WHERE user_id = ? AND has_access = 1",
+                (user_id,)) or []
+            allowed = {_row(r, "library_id", 0) for r in rows}
+
+        cat_excluded = {str(x) for x in (_json_list(cfg.get("CATEGORY_EXCLUDE")) or [])}
+        libs_by_unit = {}
+        for l in libs:
+            if allowed is not None and l["id"] not in allowed:
+                continue
+            info = {"id": l["id"], "name": l["name"]}
+            libs_by_unit.setdefault(CAT_PREFIX + str(l["id"]), []).append(info)
+            if str(l["id"]) in cat_excluded:
+                continue
+            libs_by_unit.setdefault(str(l["group_id"]) if l["group_id"] in group_ids else UNGROUPED_KEY, []).append(info)
+
+        admin_sel = self._admin_selection(self._units(groups, libs), cfg)
+        selection = self._apply_prefs(admin_sel, prefs)
+
+        # 필요한 카테고리 목록 (공유 캐시 / 없으면 지금 계산 / 오래됐으면 뒤에서 갱신)
+        needed = sorted({l["id"] for sel in selection for l in (libs_by_unit.get(sel["key"]) or [])})
+        lists, refreshing, oldest = self._library_lists(db_type, needed, cfg)
+
+        title_fmt = str(cfg.get("TITLE_FORMAT") or "{group} 신규 추가 도서")
+        fetch_n = min(per_group * 2, MAX_CAP * 2)
+        group_items = []
+        for sel in selection:
+            libs_in = libs_by_unit.get(sel["key"]) or []
+            merged = []
+            for l in libs_in:
+                merged.extend(lists.get(l["id"]) or [])
+            merged.sort(key=lambda b: (str(b.get("created_at") or ""), b.get("id") or 0), reverse=True)
+            try:
+                title = title_fmt.format(group=sel["name"])
+            except (KeyError, IndexError, ValueError):
+                title = f"{sel['name']} 신규 추가 도서"
+            group_items.append({
+                "type": "group", "kind": sel.get("kind", "group"), "key": sel["key"],
+                "group_name": sel["name"], "title": title, "color": sel["color"], "style": sel["style"],
+                "libraries": libs_in,
+                "books": [dict(b) for b in merged[:fetch_n]],  # 공유 캐시 원본을 건드리지 않게 복사
+            })
+
+        layout = prefs.get("layout") if prefs.get("layout") in LAYOUTS else (
+            cfg.get("LAYOUT") if cfg.get("LAYOUT") in LAYOUTS else "rows")
+        meta = {
+            "type": "meta",
+            "db_type": db_type,
+            "is_admin": role == "admin",
+            "layout": layout,
+            "allow_prefs": allow_prefs and user_id is not None,
+            "show_progress": _to_bool(cfg.get("SHOW_PROGRESS"), True),
+            "per_group": per_group,
+            "limit_mode": limit_mode,
+            "recent_days": recent_days,
+            "available": [{"key": s["key"], "name": s["name"], "style": s["style"]} for s in admin_sel],
+            "prefs": prefs,
+            "styles": STYLES,
+            "layouts": LAYOUTS,
+            "hide_empty": _to_bool(cfg.get("HIDE_EMPTY"), True),
+            "auto_refresh": _to_int(cfg.get("AUTO_REFRESH"), 120, 0, 3600),
+            "refreshing": bool(refreshing),
+            "built_at": oldest,
+        }
+        items = [meta] + group_items
+        self._apply_user_state(db_type, items, user_id, role, cfg, prefs, per_group)
+        meta["sig"] = _hash([[g["key"], g["style"], [(b["id"], b.get("is_favorite"), b.get("progress"))
+                                                        for b in g["books"]]] for g in items[1:]] + [layout])
         return {"success": True, "items": items}
 
+    # ================================================================ 공유 캐시 (메모리 + Redis)
+    def _cget(self, key):
+        hit = _MEM.get(key)
+        if hit is not None:
+            return hit
+        try:
+            raw = self.cache_get(key)
+        except Exception:
+            raw = None
+        if raw is None:
+            return None
+        try:
+            val = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        _MEM.set(key, val, MEM_TTL)
+        return val
+
+    def _cset(self, key, val, ttl):
+        _MEM.set(key, val, min(ttl, MEM_TTL) if ttl else MEM_TTL)
+        try:
+            self.cache_set(key, json.dumps(val, ensure_ascii=False, default=str), ttl=ttl)
+        except Exception:
+            pass
+
+    def _cdel(self, key):
+        _MEM.delete(key)
+        try:
+            self.cache_delete(key)
+        except Exception:
+            pass
+
+    def _structure(self, db_type):
+        """그룹·카테고리 구조 (모든 사용자 공용, 1분)."""
+        key = f"struct:{db_type}"
+        cached = self._cget(key)
+        if cached:
+            return cached
+        gw = self.get_db_gateway(db_type)
+        groups = self._load_groups(gw)
+        libs = []
+        for r in self._load_libraries(gw):
+            libs.append({"id": _row(r, "id", 0), "group_id": _row(r, "group_id", 1), "name": _row(r, "name", 2) or "",
+                         "content_kind": _row(r, "content_kind", 3) or "", "color": _row(r, "color", 4) or ""})
+        try:
+            kinds = {_row(r, "code", 0): _row(r, "name", 1) for r in (gw.fetch_all("SELECT code, name FROM library_kinds") or [])}
+        except Exception:
+            kinds = {}
+        labels = {}
+        for l in libs:
+            code = l["content_kind"]
+            kind = kinds.get(code) or (code if code and code != "unspecified" else "미지정")
+            labels[str(l["id"])] = f"{l['name']} · {kind}"
+        struct = {"groups": groups, "libs": libs, "labels": labels}
+        self._cset(key, struct, STRUCT_TTL)
+        return struct
+
+    # ---------------------------------------------------------------- 바뀐 카테고리 표시
+    def _mark_dirty(self, db_type, lib_ids):
+        key = f"dirty:{db_type}"
+        now = time.time()
+        with _LOCK:
+            dirty = self._cget(key) or {}
+            for lib in lib_ids:
+                dirty[str(lib)] = now
+            # 하루 넘은 표시는 정리
+            dirty = {k: v for k, v in dirty.items() if now - float(v or 0) < 86400}
+            self._cset(key, dirty, 86400)
+
+    def _lib_sig(self, cfg):
+        """카테고리 목록 내용에 영향을 주는 설정만 묶은 서명 - 바뀌면 새로 계산한다."""
+        per_group, _since, mode, days = self._limits(cfg)
+        return _hash([mode, days, per_group, _to_bool(cfg.get("SHOW_RECENT_BADGE"), True),
+                      _to_int(cfg.get("BADGE_DAYS"), 7, 1, 365)])
+
+    def _library_lists(self, db_type, lib_ids, cfg):
+        """카테고리별 최신 목록을 돌려준다: {lib_id: [book, ...]}, 뒤에서 갱신 중인지, 가장 오래된 계산 시각.
+        - 캐시에 없으면 지금 계산(처음 한 번)
+        - CACHE_TTL(기본 300초)이 지났거나 스캔으로 바뀌었으면 이전 목록을 그대로 주고 뒤에서 다시 계산
+        - CACHE_TTL = 0이면 캐시 없이 매번 계산"""
+        ttl = _to_int(cfg.get("CACHE_TTL"), 300, 0, 86400)
+        sig = self._lib_sig(cfg)
+        if ttl == 0:
+            fresh = self._query_libraries(db_type, lib_ids, cfg)
+            return fresh, False, time.time()
+
+        dirty = self._cget(f"dirty:{db_type}") or {}
+        all_dirty = float(dirty.get("*") or 0)
+        now = time.time()
+        out, missing, stale = {}, [], []
+        oldest = None
+        for lib in lib_ids:
+            entry = self._cget(f"lib:{db_type}:{lib}:{sig}")
+            if not entry:
+                missing.append(lib)
+                continue
+            out[lib] = entry.get("books") or []
+            built = float(entry.get("t") or 0)
+            oldest = built if oldest is None else min(oldest, built)
+            changed = max(all_dirty, float(dirty.get(str(lib)) or 0))
+            if now - built > ttl or changed > built:
+                stale.append(lib)
+        if missing:  # 처음 보는 카테고리만 지금 계산 (나머지는 기다리지 않음)
+            built_now = self._build_libraries(db_type, missing, cfg)
+            for lib in missing:
+                entry = self._cget(f"lib:{db_type}:{lib}:{sig}") or {}
+                out[lib] = entry.get("books") or []
+            if built_now and oldest is None:
+                oldest = now
+        refreshing = False
+        if stale:
+            refreshing = self._schedule_refresh(db_type, stale, cfg)
+        return out, refreshing, oldest
+
+    def _schedule_refresh(self, db_type, lib_ids, cfg):
+        """뒤에서 한 번만 다시 계산한다. 같은 세션의 갱신이 돌고 있거나, 마지막 갱신 뒤
+        REFRESH_DELAY(기본 30초)가 안 지났으면 건너뛴다(스캔이 몰려도 묶어서 처리)."""
+        delay = _to_int(cfg.get("REFRESH_DELAY"), 30, 0, 3600)
+        now = time.time()
+        with _LOCK:
+            if _RUNNING.get(db_type):
+                return True
+            status = self._cget(f"status:{db_type}") or {}
+            if now - float(status.get("last_start") or 0) < delay:
+                return False
+            # 여러 워커(프로세스)가 동시에 돌리지 않게 Redis 표시도 남긴다
+            if self._cget(f"building:{db_type}") and now - float(self._cget(f"building:{db_type}") or 0) < 120:
+                return True
+            _RUNNING[db_type] = True
+            self._cset(f"building:{db_type}", now, 120)
+
+        def worker():
+            try:
+                self._build_libraries(db_type, lib_ids, cfg, record_status=True)
+            finally:
+                with _LOCK:
+                    _RUNNING[db_type] = False
+                self._cdel(f"building:{db_type}")
+
+        threading.Thread(target=worker, name=f"gnb-refresh-{db_type}", daemon=True).start()
+        return True
+
+    def _build_libraries(self, db_type, lib_ids, cfg, record_status=False):
+        """카테고리 목록을 계산해 공유 캐시에 넣는다. 실패해도 이전 목록은 그대로 둔다."""
+        sig = self._lib_sig(cfg)
+        status_key = f"status:{db_type}"
+        started = time.time()
+        if record_status:
+            st = self._cget(status_key) or {}
+            st["last_start"] = started
+            self._cset(status_key, st, 86400 * 7)
+        try:
+            lists = self._query_libraries(db_type, lib_ids, cfg)
+            for lib, books in lists.items():
+                # 저장 시각은 '조회를 시작한 시각' - 조회 중에 들어온 스캔 표시는 다음 갱신 대상으로 남는다
+                self._cset(f"lib:{db_type}:{lib}:{sig}", {"t": started, "books": books}, LIB_TTL)
+        except Exception as e:
+            print(f"[group_new_books] refresh failed ({db_type}): {e}")
+            if record_status:
+                st = self._cget(status_key) or {}
+                st["fails"] = int(st.get("fails") or 0) + 1
+                st["last_error"] = str(e)[:300]
+                st["last_error_at"] = time.time()
+                self._cset(status_key, st, 86400 * 7)
+                if st["fails"] >= FAIL_ALERT:
+                    self._report_failure(db_type, st)
+            return 0
+        if record_status:
+            st = self._cget(status_key) or {}
+            had_fail = int(st.get("fails") or 0) >= FAIL_ALERT
+            st.update({"last_build": time.time(), "last_elapsed": round(time.time() - started, 2),
+                       "fails": 0, "last_count": len(lists)})
+            self._cset(status_key, st, 86400 * 7)
+            if had_fail:
+                try:
+                    self.resolve_problem("refresh_failed", db_type=db_type)
+                except Exception:
+                    pass
+        return len(lists)
+
+    def _report_failure(self, db_type, st):
+        try:  # report_problem은 BookOasis 2.8.4+ 선택 계약 - 없으면 로그만
+            self.report_problem(
+                "refresh_failed",
+                title="그룹별 신규 추가 도서 목록을 갱신하지 못하고 있습니다",
+                detail=f"{st.get('fails')}회 연속 실패 · 이전 목록을 계속 보여 줍니다 · 마지막 오류: {st.get('last_error')}",
+                severity="warning", db_type=db_type)
+        except Exception as e:
+            print(f"[group_new_books] report_problem unavailable: {e}")
+
+    def _status_view(self, db_type, struct=None):
+        st = self._cget(f"status:{db_type}") or {}
+        dirty = self._cget(f"dirty:{db_type}") or {}
+        last_build = float(st.get("last_build") or 0)
+        pending = [k for k, v in dirty.items() if float(v or 0) > last_build]
+        return {
+            "last_build": last_build or None,
+            "last_elapsed": st.get("last_elapsed"),
+            "last_count": st.get("last_count"),
+            "fails": int(st.get("fails") or 0),
+            "last_error": st.get("last_error"),
+            "pending": len(pending),
+            "building": bool(_RUNNING.get(db_type)),
+            "redis": self._redis_ok(),
+        }
+
+    def _redis_ok(self):
+        try:
+            self.cache_set("ping", "1", ttl=30)
+            return self.cache_get("ping") is not None
+        except Exception:
+            return False
+
+    # ---------------------------------------------------------------- 카테고리별 조회
+    def _query_libraries(self, db_type, lib_ids, cfg):
+        """카테고리마다 최근 추가 순 시리즈 대표 목록. 카테고리 하나씩 짧은 쿼리로(인덱스 library_id 사용)."""
+        per_group, since, _mode, _days = self._limits(cfg)
+        fetch_n = min(per_group * 2, MAX_CAP * 2)
+        gw = self.get_db_gateway(db_type)
+        struct = self._structure(db_type)
+        labels = struct.get("labels") or {}
+        badge_days = _to_int(cfg.get("BADGE_DAYS"), 7, 1, 365)
+        badge_cutoff = None
+        if _to_bool(cfg.get("SHOW_RECENT_BADGE"), True):
+            badge_cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - badge_days * 86400))
+        adult_keywords = None
+        level_fn = None
+        if db_type in ("general", "adult"):
+            try:
+                from services.content_rating_service import ContentRatingService
+                adult_keywords = ContentRatingService.get_adult_keywords()
+                level_fn = ContentRatingService.compute_effective_level
+            except Exception as e:  # 코어 버전에 따라 없을 수 있음 - 등급 0으로 두지 않고 '모름'으로
+                print(f"[group_new_books] content rating unavailable: {e}")
+        out = {}
+        for lib in lib_ids:
+            books = self._recent_books(gw, db_type, lib, fetch_n, since)
+            for b in books:
+                b["category"] = labels.get(str(lib), "")
+                if level_fn is not None:
+                    b["lv"] = level_fn(b.pop("_books_lv", None), b.pop("_genre", None), b.pop("_tags", None), adult_keywords)
+                else:
+                    for k in ("_books_lv", "_genre", "_tags"):
+                        b.pop(k, None)
+            if books and badge_cutoff:
+                self._annotate_badges(gw, db_type, books, badge_cutoff, badge_days)
+            out[lib] = books
+        return out
+
+    def _recent_books(self, gw, db_type, lib_id, limit, since):
+        params = [lib_id]
+        since_sql = ""
+        if since:
+            since_sql = " AND {a}.created_at >= ?"
+            params.append(since)
+        window = max(SCAN_WINDOW, limit * 10)
+
+        if db_type in ("audiobook", "video"):
+            table, alias, count_col = ("audiobooks", "a", "total_tracks") if db_type == "audiobook" else ("videos", "v", "total_episodes")
+            rows = gw.fetch_all(
+                f"""
+                SELECT {alias}.id, {alias}.library_id, {alias}.title, {alias}.created_at,
+                       {alias}.{count_col} AS total_pages
+                FROM {table} {alias}
+                WHERE COALESCE({alias}.is_deleted, 0) = 0
+                  AND {alias}.library_id = ?{since_sql.format(a=alias)}
+                ORDER BY {alias}.created_at DESC, {alias}.id DESC
+                LIMIT ?
+                """,
+                tuple(params + [limit]),
+            ) or []
+            out = []
+            for r in rows:
+                bid = _row(r, "id")
+                title = _row(r, "title") or ""
+                out.append({
+                    "id": bid, "library_id": _row(r, "library_id"), "title": title, "raw_title": title,
+                    "series_name": title, "display": title,
+                    "cover": f"/api/media/{table}/{bid}/cover", "file_format": db_type,
+                    "total_pages": _row(r, "total_pages") or 0, "created_at": str(_row(r, "created_at") or ""),
+                })
+            return out
+
+        rows = gw.fetch_all(
+            f"""
+            SELECT x.id, x.library_id, x.title, x.title_alias, x.series_name, x.series_alias,
+                   x.cover_image, x.cover_updated_at, x.file_format, x.total_pages, x.created_at,
+                   x.books_lv, x.genre, x.tags
+            FROM (
+                SELECT r.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY
+                               CASE WHEN r.series_name IS NULL OR r.series_name = '' THEN r.id ELSE NULL END,
+                               CASE WHEN r.series_name IS NULL OR r.series_name = '' THEN NULL ELSE r.series_name END
+                           ORDER BY r.created_at DESC, r.id DESC
+                       ) AS series_rank
+                FROM (
+                    SELECT b.id, b.library_id, b.title, b.title_alias, b.series_name, b.series_alias,
+                           b.cover_image, b.cover_updated_at, b.file_format, b.total_pages, b.created_at,
+                           b.books_lv, b.genre, b.tags
+                    FROM books b
+                    WHERE COALESCE(b.is_deleted, 0) = 0
+                      AND b.library_id = ?{since_sql.format(a='b')}
+                    ORDER BY b.created_at DESC, b.id DESC
+                    LIMIT {int(window)}
+                ) r
+            ) x
+            WHERE x.series_rank = 1
+            ORDER BY x.created_at DESC, x.id DESC
+            LIMIT ?
+            """,
+            tuple(params + [limit]),
+        ) or []
+
+        out = []
+        for r in rows:
+            series = _row(r, "series_name") or ""
+            out.append({
+                "id": _row(r, "id"),
+                "library_id": _row(r, "library_id"),
+                "title": _row(r, "title_alias") or _row(r, "title") or "",
+                "raw_title": _row(r, "title") or "",  # 즐겨찾기 API는 원본 title로 단행본을 찾는다
+                "series_name": series,
+                "display": _row(r, "series_alias") or series or _row(r, "title_alias") or _row(r, "title") or "",
+                "cover": self._cover_url(_row(r, "cover_image"), _row(r, "cover_updated_at")),
+                "file_format": _row(r, "file_format") or "",
+                "total_pages": _row(r, "total_pages") or 0,
+                "created_at": str(_row(r, "created_at") or ""),
+                "_books_lv": _row(r, "books_lv"), "_genre": _row(r, "genre"), "_tags": _row(r, "tags"),
+            })
+        return out
+
+    # ---------------------------------------------------------------- 사용자별 거르기 (캐시 안 함)
+    def _apply_user_state(self, db_type, items, user_id, role, cfg, prefs, per_group):
+        """응답 직전에 사용자마다: 삭제된 책 빼기, 등급 거르기, 즐겨찾기/진행률 덧입히기, 다 읽은 책 숨기기."""
+        groups = [g for g in items if g.get("type") == "group"]
+        meta = next((g for g in items if g.get("type") == "meta"), {})
+        ids = list({b["id"] for g in groups for b in g.get("books", []) if b.get("id") is not None})
+        alive, fav, progress = set(ids), set(), {}
+        if ids:
+            gw = self.get_db_gateway(db_type)
+            table = {"audiobook": "audiobooks", "video": "videos"}.get(db_type, "books")
+            alive = set()
+            for part in _chunks(ids):
+                marks = ",".join("?" for _ in part)
+                # 캐시 뒤에 삭제된 책은 바로 뺀다 (기본키 조회라 가볍다)
+                try:
+                    rows = gw.fetch_all(
+                        f"SELECT id FROM {table} WHERE COALESCE(is_deleted, 0) = 0 AND id IN ({marks})", tuple(part)) or []
+                    alive |= {_row(r, "id", 0) for r in rows}
+                except Exception as e:
+                    print(f"[group_new_books] alive check skipped: {e}")
+                    alive |= set(part)
+                try:
+                    if db_type in ("audiobook", "video"):
+                        rows = gw.fetch_all(
+                            f"SELECT id FROM {table} WHERE COALESCE(is_favorite, 0) = 1 AND id IN ({marks})", tuple(part)) or []
+                        fav |= {_row(r, "id", 0) for r in rows}
+                    elif user_id is not None:
+                        rows = gw.fetch_all(
+                            f"SELECT book_id FROM user_favorites WHERE user_id = ? AND book_id IN ({marks})",
+                            tuple([user_id] + part)) or []
+                        fav |= {_row(r, "book_id", 0) for r in rows}
+                except Exception as e:  # 부가 기능 - 실패해도 목록은 보여준다
+                    print(f"[group_new_books] favorite lookup skipped: {e}")
+                if db_type in ("general", "adult") and user_id is not None:
+                    try:
+                        rows = gw.fetch_all(
+                            f"SELECT book_id, pages_read, is_completed FROM user_progress "
+                            f"WHERE user_id = ? AND book_id IN ({marks})", tuple([user_id] + part)) or []
+                        for r in rows:
+                            progress[_row(r, "book_id", 0)] = (int(_row(r, "pages_read", 1) or 0), int(_row(r, "is_completed", 2) or 0))
+                    except Exception as e:
+                        print(f"[group_new_books] progress lookup skipped: {e}")
+
+        hide_read = prefs.get("hide_read") if prefs.get("hide_read") is not None else _to_bool(cfg.get("HIDE_READ"), False)
+        show_progress = _to_bool(cfg.get("SHOW_PROGRESS"), True)
+        max_level = self._user_rating_max(role) if _to_bool(cfg.get("RATING_FILTER"), True) else None
+        hidden_by_rating = 0
+        for g in groups:
+            kept = []
+            for b in g.get("books", []):
+                if b.get("id") not in alive:
+                    continue
+                lv = b.pop("lv", None)
+                if max_level is not None and lv is not None and int(lv) > max_level:
+                    hidden_by_rating += 1
+                    continue
+                b["is_favorite"] = 1 if b.get("id") in fav else 0
+                pages, done = progress.get(b.get("id"), (0, 0))
+                pct = None
+                total = int(b.get("total_pages") or 0)
+                if done:
+                    pct = 100
+                elif pages > 0 and str(b.get("file_format") or "").lower() == "epub":
+                    pct = min(pages, 100)  # EPUB은 pages_read가 퍼센트 (코어와 같음)
+                elif pages > 0 and total > 0:
+                    pct = min(100, round(pages * 100 / total))
+                is_read = bool(done) or (pct is not None and pct >= READ_PERCENT)
+                b["is_read"] = 1 if is_read else 0
+                b["progress"] = pct if (show_progress and pct is not None) else None
+                if hide_read and is_read:
+                    continue
+                kept.append(b)
+            g["books"] = kept[:per_group]
+        if meta.get("hide_empty", True):
+            items[:] = [g for g in items if g.get("type") != "group" or g.get("books")]
+        if meta:
+            meta["hide_read"] = bool(hide_read)
+
+    def _user_rating_max(self, role):
+        """코어 로그인 때 세션에 넣는 content_rating_max와 같은 기준 (관리자는 제한 없음)."""
+        if role == "admin":
+            return None
+        try:
+            val = _flask_session.get("content_rating_max", 18) if _flask_session is not None else 18
+            return int(val)
+        except Exception:
+            return 18
+
+    # ================================================================ 설정 / 개인 설정 / 줄 고르기
     @staticmethod
     def _limits(cfg, limit=20):
         """표시 기준 -> (그룹당 최대 권수, 기간 시작 시각 또는 None, 기준, 일수).
@@ -281,7 +817,6 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
             since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - days * 86400))
         return cap, since, mode, days
 
-    # ---------------------------------------------------------------- 설정/개인 설정
     def _current_user(self):
         if _flask_session is None:
             return None, None
@@ -345,7 +880,6 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
             out["hide_read"] = _to_bool(raw.get("hide_read"))
         return out
 
-    # ---------------------------------------------------------------- 그룹 선택
     @staticmethod
     def _load_groups(gw):
         rows = gw.fetch_all("SELECT id, name, color FROM library_groups ORDER BY sort_order ASC, name ASC") or []
@@ -448,243 +982,6 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         out.sort(key=lambda x: x["_rank"])
         for item in out:
             item.pop("_rank", None)
-        return out
-
-    # ---------------------------------------------------------------- 데이터 만들기 (캐시 대상)
-    def _build(self, db_type, user_id, role, cfg, prefs, per_group):
-        gw = self.get_db_gateway(db_type)
-        groups = self._load_groups(gw)
-        group_ids = {g["id"] for g in groups}
-
-        libs = self._load_libraries(gw)
-        try:
-            kinds = {_row(r, "code", 0): _row(r, "name", 1) for r in (gw.fetch_all("SELECT code, name FROM library_kinds") or [])}
-        except Exception:
-            kinds = {}
-
-        allowed = None
-        if role != "admin":
-            rows = gw.fetch_all(
-                "SELECT library_id FROM user_category_permissions WHERE user_id = ? AND has_access = 1",
-                (user_id,),
-            ) or []
-            allowed = {_row(r, "library_id", 0) for r in rows}
-
-        lib_labels, libs_by_group = {}, {}
-        cat_excluded = {str(x) for x in (_json_list(cfg.get("CATEGORY_EXCLUDE")) or [])}
-        for r in libs:
-            lib_id, gid, name = _row(r, "id", 0), _row(r, "group_id", 1), _row(r, "name", 2) or ""
-            code = _row(r, "content_kind", 3) or ""
-            kind = kinds.get(code) or (code if code and code != "unspecified" else "미지정")
-            lib_labels[lib_id] = f"{name} · {kind}"
-            if allowed is not None and lib_id not in allowed:
-                continue
-            info = {"id": lib_id, "name": name}
-            # 자기 줄('따로 한 줄' 또는 그룹 없는 카테고리)에는 항상 들어간다
-            libs_by_group.setdefault(CAT_PREFIX + str(lib_id), []).append(info)
-            if str(lib_id) in cat_excluded:  # 그룹 줄 / 미분류(묶음) 줄에서는 뺀다
-                continue
-            libs_by_group.setdefault(str(gid) if gid in group_ids else UNGROUPED_KEY, []).append(info)
-
-        admin_sel = self._admin_selection(self._units(groups, libs), cfg)
-        selection = self._apply_prefs(admin_sel, prefs)
-
-        title_fmt = str(cfg.get("TITLE_FORMAT") or "{group} 신규 추가 도서")
-        _cap, since, limit_mode, recent_days = self._limits(cfg)
-        badge_days = _to_int(cfg.get("BADGE_DAYS"), 7, 1, 365)
-        badge_cutoff = None
-        if _to_bool(cfg.get("SHOW_RECENT_BADGE"), True):
-            badge_cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - badge_days * 86400))
-        # 다 읽은 책을 숨기면 줄이 비지 않게 넉넉히 가져온 뒤 _apply_user_state에서 자른다
-        fetch_n = min(per_group * 2, MAX_CAP * 2)
-
-        group_items = []
-        for sel in selection:
-            libs_in = libs_by_group.get(sel["key"]) or []
-            lib_ids = [l["id"] for l in libs_in]
-            books = self._recent_books(gw, db_type, lib_ids, fetch_n, since) if lib_ids else []
-            for b in books:
-                b["category"] = lib_labels.get(b.get("library_id"), "")
-            if books and badge_cutoff:
-                self._annotate_badges(gw, db_type, books, badge_cutoff, badge_days)
-            try:
-                title = title_fmt.format(group=sel["name"])
-            except (KeyError, IndexError, ValueError):
-                title = f"{sel['name']} 신규 추가 도서"
-            group_items.append({
-                "type": "group",
-                "kind": sel.get("kind", "group"),
-                "key": sel["key"],
-                "group_name": sel["name"],
-                "title": title,
-                "color": sel["color"],
-                "style": sel["style"],
-                "libraries": libs_in,   # 제목 클릭 → 카테고리 목록
-                "books": books,
-            })
-
-        layout = prefs.get("layout") if prefs.get("layout") in LAYOUTS else (
-            cfg.get("LAYOUT") if cfg.get("LAYOUT") in LAYOUTS else "rows")
-        meta = {
-            "type": "meta",
-            "db_type": db_type,
-            "is_admin": role == "admin",
-            "layout": layout,
-            "allow_prefs": _to_bool(cfg.get("ALLOW_USER_PREFS"), True) and user_id is not None,
-            "show_progress": _to_bool(cfg.get("SHOW_PROGRESS"), True),
-            "per_group": per_group,
-            "limit_mode": limit_mode,
-            "recent_days": recent_days,
-            # 사용자 "내 홈 설정" 패널용: 관리자가 켠 그룹 전체(사용자가 숨긴 것 포함)
-            "available": [{"key": s["key"], "name": s["name"], "style": s["style"]} for s in admin_sel],
-            "prefs": prefs,
-            "styles": STYLES,
-            "layouts": LAYOUTS,
-            "hide_empty": _to_bool(cfg.get("HIDE_EMPTY"), True),
-        }
-        return [meta] + group_items
-
-    # ---------------------------------------------------------------- 사용자 상태 덧입히기 (캐시 안 함)
-    def _apply_user_state(self, db_type, items, user_id, cfg, prefs, per_group):
-        groups = [g for g in items if g.get("type") == "group"]
-        meta = next((g for g in items if g.get("type") == "meta"), {})
-        ids = [b["id"] for g in groups for b in g.get("books", []) if b.get("id") is not None]
-        fav, progress = set(), {}
-        if ids:
-            gw = self.get_db_gateway(db_type)
-            for part in _chunks(ids):
-                marks = ",".join("?" for _ in part)
-                try:
-                    if db_type in ("audiobook", "video"):
-                        table = "audiobooks" if db_type == "audiobook" else "videos"
-                        rows = gw.fetch_all(
-                            f"SELECT id FROM {table} WHERE COALESCE(is_favorite, 0) = 1 AND id IN ({marks})", tuple(part)) or []
-                        fav |= {_row(r, "id", 0) for r in rows}
-                    elif user_id is not None:
-                        rows = gw.fetch_all(
-                            f"SELECT book_id FROM user_favorites WHERE user_id = ? AND book_id IN ({marks})",
-                            tuple([user_id] + part)) or []
-                        fav |= {_row(r, "book_id", 0) for r in rows}
-                except Exception as e:  # 부가 기능 - 실패해도 목록은 보여준다
-                    print(f"[group_new_books] favorite lookup skipped: {e}")
-                if db_type in ("general", "adult") and user_id is not None:
-                    try:
-                        rows = gw.fetch_all(
-                            f"SELECT book_id, pages_read, is_completed FROM user_progress "
-                            f"WHERE user_id = ? AND book_id IN ({marks})", tuple([user_id] + part)) or []
-                        for r in rows:
-                            progress[_row(r, "book_id", 0)] = (int(_row(r, "pages_read", 1) or 0), int(_row(r, "is_completed", 2) or 0))
-                    except Exception as e:
-                        print(f"[group_new_books] progress lookup skipped: {e}")
-
-        hide_read = prefs.get("hide_read") if prefs.get("hide_read") is not None else _to_bool(cfg.get("HIDE_READ"), False)
-        show_progress = _to_bool(cfg.get("SHOW_PROGRESS"), True)
-        for g in groups:
-            kept = []
-            for b in g.get("books", []):
-                b["is_favorite"] = 1 if b.get("id") in fav else 0
-                pages, done = progress.get(b.get("id"), (0, 0))
-                pct = None
-                total = int(b.get("total_pages") or 0)
-                if done:
-                    pct = 100
-                elif pages > 0 and str(b.get("file_format") or "").lower() == "epub":
-                    pct = min(pages, 100)  # EPUB은 pages_read가 퍼센트 (코어와 같음)
-                elif pages > 0 and total > 0:
-                    pct = min(100, round(pages * 100 / total))
-                is_read = bool(done) or (pct is not None and pct >= READ_PERCENT)
-                b["is_read"] = 1 if is_read else 0
-                b["progress"] = pct if (show_progress and pct is not None) else None
-                if hide_read and is_read:
-                    continue
-                kept.append(b)
-            g["books"] = kept[:per_group]
-        if meta.get("hide_empty", True):
-            items[:] = [g for g in items if g.get("type") != "group" or g.get("books")]
-        if meta:
-            meta["hide_read"] = bool(hide_read)
-
-    # ---------------------------------------------------------------- 조회
-    def _recent_books(self, gw, db_type, lib_ids, limit, since):
-        # 시리즈 대표를 고를 최근 범위: 기본 1000권, 많이 보여줄수록 넓히고 제한 없음이면 그룹 전체
-        window_sql = f"LIMIT {max(SCAN_WINDOW, limit * 10)}"
-        marks = ",".join("?" for _ in lib_ids)
-        params = list(lib_ids)
-        since_sql = ""
-        if since:
-            since_sql = " AND {a}.created_at >= ?"
-            params.append(since)
-
-        if db_type in ("audiobook", "video"):
-            table, alias, count_col = ("audiobooks", "a", "total_tracks") if db_type == "audiobook" else ("videos", "v", "total_episodes")
-            rows = gw.fetch_all(
-                f"""
-                SELECT {alias}.id, {alias}.library_id, {alias}.title, {alias}.created_at,
-                       {alias}.{count_col} AS total_pages
-                FROM {table} {alias}
-                WHERE COALESCE({alias}.is_deleted, 0) = 0
-                  AND {alias}.library_id IN ({marks}){since_sql.format(a=alias)}
-                ORDER BY {alias}.created_at DESC, {alias}.id DESC
-                LIMIT ?
-                """,
-                tuple(params + [limit]),
-            ) or []
-            out = []
-            for r in rows:
-                bid = _row(r, "id")
-                title = _row(r, "title") or ""
-                out.append({
-                    "id": bid, "library_id": _row(r, "library_id"), "title": title, "raw_title": title,
-                    "series_name": title, "display": title,
-                    "cover": f"/api/media/{table}/{bid}/cover", "file_format": db_type,
-                    "total_pages": _row(r, "total_pages") or 0, "created_at": str(_row(r, "created_at") or ""),
-                })
-            return out
-
-        rows = gw.fetch_all(
-            f"""
-            SELECT x.id, x.library_id, x.title, x.title_alias, x.series_name, x.series_alias,
-                   x.cover_image, x.cover_updated_at, x.file_format, x.total_pages, x.created_at
-            FROM (
-                SELECT r.*,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY r.library_id,
-                               CASE WHEN r.series_name IS NULL OR r.series_name = '' THEN r.id ELSE NULL END,
-                               CASE WHEN r.series_name IS NULL OR r.series_name = '' THEN NULL ELSE r.series_name END
-                           ORDER BY r.created_at DESC, r.id DESC
-                       ) AS series_rank
-                FROM (
-                    SELECT b.id, b.library_id, b.title, b.title_alias, b.series_name, b.series_alias,
-                           b.cover_image, b.cover_updated_at, b.file_format, b.total_pages, b.created_at
-                    FROM books b
-                    WHERE COALESCE(b.is_deleted, 0) = 0
-                      AND b.library_id IN ({marks}){since_sql.format(a='b')}
-                    ORDER BY b.created_at DESC, b.id DESC
-                    {window_sql}
-                ) r
-            ) x
-            WHERE x.series_rank = 1
-            ORDER BY x.created_at DESC, x.id DESC
-            LIMIT ?
-            """,
-            tuple(params + [limit]),
-        ) or []
-
-        out = []
-        for r in rows:
-            series = _row(r, "series_name") or ""
-            out.append({
-                "id": _row(r, "id"),
-                "library_id": _row(r, "library_id"),
-                "title": _row(r, "title_alias") or _row(r, "title") or "",
-                "raw_title": _row(r, "title") or "",  # 즐겨찾기 API는 원본 title로 단행본을 찾는다
-                "series_name": series,
-                "display": _row(r, "series_alias") or series or _row(r, "title_alias") or _row(r, "title") or "",
-                "cover": self._cover_url(_row(r, "cover_image"), _row(r, "cover_updated_at")),
-                "file_format": _row(r, "file_format") or "",
-                "total_pages": _row(r, "total_pages") or 0,
-                "created_at": str(_row(r, "created_at") or ""),
-            })
         return out
 
     def _annotate_badges(self, gw, db_type, books, cutoff, days):

@@ -99,16 +99,73 @@ async function rpc(actionId, context) {
   if (!json || !json.success) throw new Error((json && json.error) || 'request failed');
   return json;
 }
-async function refresh() {
+// silent=true: 자동 새로고침 - 내용(서명)이 같으면 다시 그리지 않고, 다르면 스크롤 위치를 지켜서 다시 그린다
+var lastFetch = Date.now();
+async function refresh(silent) {
   try {
     var limit = data.meta.per_group || 20;
     var res = await fetch('/api/media/dashboard/widgets/' + encodeURIComponent(pluginId) + '/data?type=' +
       encodeURIComponent(dbType()) + '&limit=' + limit + '&_=' + Date.now(), { cache: 'no-store' });
     var json = await res.json();
-    if (json && json.success) { load(json.items); render(); }
+    lastFetch = Date.now();
+    if (!json || !json.success) return;
+    var nextMeta = (json.items || []).find(function (x) { return x && x.type === 'meta'; }) || {};
+    if (silent && nextMeta.sig && nextMeta.sig === data.meta.sig) {
+      data.meta.refreshing = nextMeta.refreshing;   // 내용은 같음 - 다시 그리지 않는다
+      return;
+    }
+    var keep = silent ? captureView() : null;
+    load(json.items);
+    render(keep);
   } catch (err) {
     console.error('[group_new_books] 새로고침 실패:', err);
   }
+}
+
+// ---------- 자동 새로고침: 탭이 보일 때만, 메뉴·설정을 여는 중엔 미룬다 ----------
+var timer = null;
+var quickTries = 0;
+function userBusy() {
+  return !!floating || !!root.querySelector('.gnb-prefs') ||
+    (shadowRoot.activeElement && shadowRoot.activeElement.tagName === 'SELECT');
+}
+function schedule() {
+  clearTimeout(timer);
+  if (!shadowRoot.host.isConnected) return;
+  var sec = Number(data.meta.auto_refresh) || 0;
+  // 서버가 '뒤에서 갱신 중'이라고 하면 곧 한 번 더 받아 온다 (최대 3번)
+  if (data.meta.refreshing && quickTries < 3) { quickTries += 1; sec = 4; } else if (!data.meta.refreshing) { quickTries = 0; }
+  if (!sec) return;
+  timer = setTimeout(tick, sec * 1000);
+}
+function tick() {
+  if (!shadowRoot.host.isConnected) { cleanupGlobal(); return; }  // 홈을 떠나 위젯이 사라짐
+  if (document.visibilityState !== 'visible' || userBusy()) { schedule(); return; }
+  refresh(true).then(schedule, schedule);
+}
+function onVisible() {
+  if (!shadowRoot.host.isConnected) { cleanupGlobal(); return; }
+  var sec = Number(data.meta.auto_refresh) || 0;
+  if (document.visibilityState === 'visible' && sec && Date.now() - lastFetch > sec * 1000 && !userBusy()) {
+    clearTimeout(timer);
+    refresh(true).then(schedule, schedule);
+  }
+}
+function cleanupGlobal() {
+  clearTimeout(timer);
+  document.removeEventListener('visibilitychange', onVisible);
+}
+document.addEventListener('visibilitychange', onVisible);
+
+// 다시 그릴 때 지킬 화면 상태: 줄마다 가로 스크롤 위치
+var cfIndex = {};
+function captureView() {
+  var view = { scroll: {} };
+  root.querySelectorAll('section.gnb__row[data-key]').forEach(function (sec) {
+    var tr = sec.querySelector('.gnb__track');
+    if (tr && tr.scrollLeft) view.scroll[sec.dataset.key] = tr.scrollLeft;
+  });
+  return view;
 }
 
 // ====================================================================== 떠 있는 메뉴 (document.body - 코어 스타일 사용)
@@ -490,6 +547,11 @@ var STYLE_RENDERERS = {
     box.appendChild(stage);
     box.appendChild(lab);
     var idx = Math.min(books.length - 1, Math.min(VIS - 2, Math.floor((books.length - 1) / 2)));
+    if (cfIndex[group.key] !== undefined) {  // 자동 새로고침 뒤에도 보던 책 위치 유지
+      var keepId = cfIndex[group.key];
+      var found = books.findIndex(function (b) { return b.id === keepId; });
+      if (found !== -1) idx = found;
+    }
     var nodes = {};
     var W = 0, cw = 0, step = 0, first = 0;
     var dragged = false;
@@ -536,6 +598,7 @@ var STYLE_RENDERERS = {
         it.classList.toggle('is-side', o !== 0);
       }
       lab.textContent = books[idx] ? label(books[idx]) + '  (' + (idx + 1) + ' / ' + books.length + ')' : '';
+      if (books[idx]) cfIndex[group.key] = books[idx].id;
     }
     function move(stepN) { idx = Math.max(0, Math.min(books.length - 1, idx + stepN)); layout(); }
 
@@ -754,12 +817,26 @@ function groupBody(group) {
 }
 function groupSection(group, lazy) {
   var sec = el('section', 'gnb__row');
+  sec.dataset.key = group.key;
   var head = groupHeader(group);
   sec.appendChild(head);
   var fill = function () {
     var body = groupBody(group);
     attachNav(head, body.nav);
     sec.appendChild(body.node);
+    var x = restoreView && restoreView.scroll[group.key];
+    if (x) {
+      var tr = body.node.classList && body.node.classList.contains('gnb__track') ? body.node : body.node.querySelector('.gnb__track');
+      // 화면에 붙은 뒤에야 스크롤 값이 먹는다 - 다음 프레임에 되돌린다
+      if (tr) requestAnimationFrame(function () {
+        tr.style.scrollBehavior = 'auto';
+        tr.dispatchEvent(new Event('scroll'));   // 30권씩 붙이는 줄이면 먼저 충분히 붙인다
+        tr.scrollLeft = x;
+        tr.dispatchEvent(new Event('scroll'));
+        tr.scrollLeft = x;
+        tr.style.scrollBehavior = '';
+      });
+    }
   };
   if (!lazy) { fill(); return sec; }
   // 항목 5: 화면 가까이 올 때 그 줄의 카드/표지를 만든다
@@ -778,7 +855,8 @@ function groupSection(group, lazy) {
 
 // ====================================================================== 배치 3종
 function renderRows(groups) {
-  groups.forEach(function (g, i) { root.appendChild(groupSection(g, i >= 2)); });
+  // 첫 화면은 아래쪽 줄을 늦게 만들고, 자동 새로고침 때는 깜빡임 없이 바로 만든다
+  groups.forEach(function (g, i) { root.appendChild(groupSection(g, !restoreView && i >= 2)); });
 }
 function renderTabs(groups) {
   var key = 'tab.' + dbType();
@@ -1015,7 +1093,9 @@ function load(list) {
   data.groups = arr.filter(function (x) { return x && (x.type === 'group' || (!x.type && Array.isArray(x.books))); })
     .map(function (g) { g.books = Array.isArray(g.books) ? g.books : []; g.key = String(g.key || g.group_name || ''); return g; });
 }
-function render() {
+var restoreView = null;
+function render(keep) {
+  restoreView = keep || null;
   closeFloating();
   cleanups.forEach(function (fn) { try { fn(); } catch (e) { /* 무시 */ } });
   cleanups = [];
@@ -1036,3 +1116,4 @@ function render() {
 
 load(items);
 render();
+schedule();
