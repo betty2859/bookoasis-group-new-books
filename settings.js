@@ -286,7 +286,7 @@ function showStatus(st, extra) {
   if (st.building) parts.push('지금 갱신 중');
   if (st.pending) parts.push('반영 대기 카테고리 ' + st.pending + '개');
   if (st.redis === false) parts.push('Redis 없음(서버 메모리 캐시 사용)');
-  if (st.fast_index !== undefined) parts.push(st.fast_index ? '빠른 조회 인덱스 사용 중(3.2.4+)' : '빠른 조회 인덱스 없음(코어 3.2.4 이전 - 기존 방식)');
+  if (st.fast_index !== undefined) parts.push(st.fast_index ? '빠른 조회 인덱스 사용 중' : '빠른 조회 인덱스 없음(기존 방식으로 조회)');
   if (st.fails) parts.push('연속 실패 ' + st.fails + '회: ' + (st.last_error || ''));
   if (extra) parts.push(extra);
   statusText.textContent = parts.join(' · ');
@@ -312,6 +312,90 @@ if (refreshBtn) {
   });
 }
 
+// ---------- 빠른 조회 인덱스 (MariaDB 전용, 관리자 버튼) ----------
+var idxBody = root.querySelector('[data-role="gnbs-index-body"]');
+var idxCreate = root.querySelector('[data-role="gnbs-index-create"]');
+var idxDrop = root.querySelector('[data-role="gnbs-index-drop"]');
+var idxPoll = null;
+async function rpcAdmin(action, context) {
+  var res = await fetch('/api/media/context-menu/book/plugins/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: session, plugin_id: pluginId, action_id: action, context: context || {} }),
+  });
+  var json = await res.json();
+  if (!json || !json.success) throw new Error((json && json.error) || '요청 실패');
+  return json;
+}
+function line(text, cls) { var d = el('div', cls || null, text); idxBody.appendChild(d); return d; }
+function renderIndex(st) {
+  idxBody.replaceChildren();
+  var engine = st.engine === 'mariadb' ? 'MariaDB ' + (st.engine_version || '').split('-')[0]
+    : (st.engine === 'sqlite' ? 'SQLite' : (st.engine || '알 수 없음'));
+  line('DB: ' + engine + (st.core_version ? ' · BookOasis ' + st.core_version : ''), 'muted');
+  (st.targets || []).forEach(function (t) {
+    if (!t.table) { line(t.label + ': 대상 없음' + (t.error ? ' (' + t.error + ')' : ''), 'muted'); return; }
+    var txt = t.label + ': ' + (t.exists ? '있음' : '없음');
+    if (t.exists && t.created_by_plugin) txt += ' (이 플러그인이 만듦)';
+    if (t.rows) txt += ' · 약 ' + Number(t.rows).toLocaleString() + '권';
+    if (t.scanning) txt += ' · 스캔 중 카테고리 ' + t.scanning + '개';
+    line(txt, t.exists ? 'ok' : null);
+  });
+  var job = st.job || {};
+  if (job.running) {
+    line((job.mode === 'drop' ? '제거' : '만드는') + ' 중… (다른 작업과 겹치면 몇 초 쉬었다 다시 시도합니다)');
+  } else if (job.finished && job.results && job.results.length) {
+    job.results.forEach(function (r) {
+      var dbLabel = { general: '일반 도서', adult: '성인 도서' }[r.db] || r.db;
+      line('최근 ' + (job.mode === 'drop' ? '제거' : '생성') + ' · ' + dbLabel + ': ' +
+        (r.ok ? '완료 (' + r.elapsed + '초)' : '실패 - ' + (r.busy ? '다른 작업이 테이블을 쓰는 중이라 미뤘습니다. 잠시 뒤 다시 눌러 주세요.' : (r.error || ''))),
+        r.ok ? 'ok' : 'bad');
+    });
+  }
+  if (st.reason) line(st.reason, 'muted');
+  idxCreate.hidden = !st.can_create;
+  idxDrop.hidden = !st.can_drop;
+  idxCreate.disabled = idxDrop.disabled = !!job.running;
+  clearTimeout(idxPoll);
+  if (job.running) idxPoll = setTimeout(loadIndex, 1500);
+}
+async function loadIndex() {
+  if (!root.isConnected) return;  // 설정 화면을 닫았으면 멈춘다
+  try {
+    var json = await rpcAdmin('gnb.admin.index_status');
+    renderIndex(json.index);
+    if (!json.index.job || !json.index.job.running) {
+      // 끝났으면 갱신 상태(빠른 조회 사용 여부)도 다시 읽는다
+      var adm = await rpcAdmin('gnb.admin.load');
+      showStatus(adm.status);
+    }
+  } catch (err) {
+    idxBody.textContent = '인덱스 상태를 확인하지 못했습니다: ' + err.message;
+  }
+}
+if (idxCreate) {
+  idxCreate.addEventListener('click', async function () {
+    var ok = window.confirm(
+      '일반·성인 도서 DB의 books 테이블에 조회용 인덱스(idx_books_library_created)를 추가합니다.\n\n' +
+      '· 책 데이터는 바뀌지 않습니다.\n' +
+      '· 만드는 동안에도 읽기·쓰기(스캔)는 계속됩니다(온라인 생성).\n' +
+      '· 다른 작업이 테이블을 쓰는 중이면 기다리지 않고 미뤘다가 다시 시도합니다.\n' +
+      '· BookOasis 3.2.4가 같은 이름으로 만드는 인덱스라 업데이트 때 중복되지 않습니다.\n\n계속할까요?');
+    if (!ok) return;
+    idxCreate.disabled = true;
+    try { await rpcAdmin('gnb.admin.index_create', { confirm: 'CREATE_INDEX' }); } catch (err) { window.alert(err.message); }
+    loadIndex();
+  });
+}
+if (idxDrop) {
+  idxDrop.addEventListener('click', async function () {
+    if (!window.confirm('이 플러그인이 만든 인덱스를 제거합니다. 홈 위젯은 이전 방식으로 동작합니다. 계속할까요?')) return;
+    idxDrop.disabled = true;
+    try { await rpcAdmin('gnb.admin.index_drop', { confirm: 'DROP_INDEX' }); } catch (err) { window.alert(err.message); }
+    loadIndex();
+  });
+}
+
 function syncLimitLabels() {
   var mode = root.querySelector('[data-role="gnbs-limit-mode"]');
   var days = root.querySelector('[data-role="gnbs-days-label"]');
@@ -334,4 +418,5 @@ load().then(function () {
   var days = root.querySelector('[name="RECENT_DAYS"]');
   if (mode && mode.value === 'days' && days && (days.value === '0' || days.value === '')) days.value = '7';
   syncLimitLabels();
+  loadIndex();
 });

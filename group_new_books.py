@@ -39,6 +39,18 @@ MEM_TTL = 60                # 프로세스 메모리 캐시 (Redis가 없어도 
 FAIL_ALERT = 3              # 연속 실패 횟수가 이만큼이면 관리자 알림 카드
 FAST_INDEX = "idx_books_library_created"   # BookOasis 3.2.4+ books(library_id, created_at)
 FAST_FIRST = 3              # 인덱스가 있으면 먼저 대표 수의 3배만 읽고, 모자라면 창 전체를 읽는다
+INDEX_TARGETS = ("general", "adult")       # 인덱스를 만들 DB - 코드에 고정 (요청 값으로 바꿀 수 없음)
+CORE_INDEX_VERSION = (3, 2, 4)             # 코어가 같은 인덱스를 만드는 버전 - 이상이면 제거 버튼을 숨긴다
+INDEX_RETRIES = 5                          # 잠금 충돌 시 다시 시도 횟수
+INDEX_RETRY_GAP = 3                        # 다시 시도 간격(초)
+INDEX_JOB_MAX = 900                        # 작업 표시가 이보다 오래 남아 있으면 끝난 것으로 본다(프로세스 재시작 대비)
+# MariaDB 전용 고정 SQL - NOWAIT(기다리지 않음) + 마무리 대기 2초 + 온라인 전용
+INDEX_CREATE_SQL = ("SET STATEMENT lock_wait_timeout=2 FOR "
+                    "CREATE INDEX IF NOT EXISTS idx_books_library_created ON books (library_id, created_at) "
+                    "NOWAIT ALGORITHM=INPLACE LOCK=NONE")
+INDEX_DROP_SQL = ("SET STATEMENT lock_wait_timeout=2 FOR "
+                  "ALTER TABLE books NOWAIT DROP INDEX IF EXISTS idx_books_library_created, "
+                  "ALGORITHM=INPLACE, LOCK=NONE")
 
 
 def _chunks(seq, n=IN_CHUNK):
@@ -46,6 +58,22 @@ def _chunks(seq, n=IN_CHUNK):
     for i in range(0, len(seq), n):
         yield seq[i:i + n]
 READ_PERCENT = 95           # 코어 BOOK_COMPLETE_PERCENT 기본값
+
+
+# 코어 ContentRatingService를 불러오지 못할 때만 쓰는 보수적 등급 판정.
+# 코어와 같은 원칙: 비어 있으면 전체이용가, 모르는 값은 최고 등급(20)으로 취급해 낮게 보지 않는다.
+_FALLBACK_LV = {
+    "everyone": 0, "일반": 0, "전체이용가": 0, "all": 0, "g": 0,
+    "ma15+": 15, "15세": 15, "15": 15, "teen": 15,
+    "m": 18, "18세": 18, "18": 18, "mature": 18, "r18": 19, "r18+": 19, "성인망가": 19, "adult manga": 19,
+    "adult only": 20, "x18+": 20,
+}
+
+
+def _fallback_level(books_lv, genre=None, tags=None, adult_keywords=None):
+    if not books_lv:
+        return 0
+    return _FALLBACK_LV.get(str(books_lv).strip().lower(), 20)
 
 
 class _MemCache:
@@ -275,6 +303,20 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
                     "config": self._config(db_type), "styles": STYLES, "layouts": LAYOUTS,
                     "status": self._status_view(db_type, struct)}
 
+        if action_id in ("gnb.admin.index_status", "gnb.admin.index_create", "gnb.admin.index_drop"):
+            if role != "admin":
+                return {"success": False, "error": "관리자만 사용할 수 있습니다."}
+            if action_id == "gnb.admin.index_status":
+                return {"success": True, "index": self._index_status()}
+            # 화면에서 확인을 받은 요청만 실행 (실수·다른 경로 호출 방지)
+            if action_id == "gnb.admin.index_create":
+                if context.get("confirm") != "CREATE_INDEX":
+                    return {"success": False, "error": "확인이 필요합니다."}
+                return self._start_index_job("create", user_id)
+            if context.get("confirm") != "DROP_INDEX":
+                return {"success": False, "error": "확인이 필요합니다."}
+            return self._start_index_job("drop", user_id)
+
         if action_id == "gnb.admin.refresh":  # 설정 화면 "지금 갱신"
             if role != "admin":
                 return {"success": False, "error": "관리자만 사용할 수 있습니다."}
@@ -287,6 +329,197 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
                     "status": self._status_view(db_type, struct)}
 
         return {"success": False, "error": f"알 수 없는 동작입니다: {action_id}"}
+
+    # ================================================================ 빠른 조회 인덱스 만들기 (관리자 버튼)
+    # 안전 원칙
+    # - 관리자만, 화면에서 확인을 받은 요청만(confirm 토큰). 대상 DB(일반·성인)와 SQL은 코드에 고정 - 외부 입력을 SQL에 넣지 않는다.
+    # - MariaDB 10.3+만. SQLite는 만드는 동안 쓰기가 멈춰 스캔 저장 오류가 날 수 있어 만들지 않는다.
+    # - NOWAIT: 다른 작업이 테이블을 잡고 있으면 기다리지 않고 바로 포기한다(뒤에 오는 조회가 줄 서지 않게).
+    # - SET STATEMENT lock_wait_timeout=2: 마무리 단계에서도 최대 2초만 기다린다(이 문장에만 적용, 연결 설정은 그대로).
+    # - ALGORITHM=INPLACE, LOCK=NONE: 온라인(읽기·쓰기 계속)으로만 만든다. 불가능하면 실행하지 않고 오류.
+    # - 뒤에서 한 번에 하나만 실행, 잠금 충돌이면 몇 번 쉬었다 다시 시도.
+    # - 제거는 이 플러그인이 만든 인덱스이고 코어가 3.2.4 미만일 때만 (코어가 쓰는 인덱스를 지우지 않게).
+    def _index_marker_key(self, db_type):
+        return f"PLUGIN_DATA_{PLUGIN_ID}_INDEX_{db_type}"
+
+    def _index_marker(self, db_type):
+        try:
+            row = self.get_db_gateway("general").get_setting(self._index_marker_key(db_type), None)
+            return json.loads(row["value"]) if row and row.get("value") else None
+        except Exception:
+            return None
+
+    def _set_index_marker(self, db_type, value):
+        self.get_db_gateway("general").set_setting(
+            self._index_marker_key(db_type), json.dumps(value, ensure_ascii=False) if value else "")
+
+    @staticmethod
+    def _engine_info(gw):
+        """('mariadb', '10.11.4-MariaDB') / ('mysql', '8.0.x') / ('sqlite', '3.x') / (None, '')"""
+        if getattr(gw, "_engine", None) == "sqlite":  # 코어 게이트웨이가 아는 경우 쿼리 없이
+            try:
+                rows = gw.fetch_all("SELECT sqlite_version() AS v")
+                return "sqlite", str(_row(rows[0], "v", 0)) if rows else ""
+            except Exception:
+                return "sqlite", ""
+        try:
+            rows = gw.fetch_all("SELECT VERSION() AS v")
+            ver = str(_row(rows[0], "v", 0)) if rows else ""
+            return ("mariadb" if "mariadb" in ver.lower() else "mysql"), ver
+        except Exception:
+            pass
+        try:
+            rows = gw.fetch_all("SELECT sqlite_version() AS v")
+            return "sqlite", str(_row(rows[0], "v", 0)) if rows else ""
+        except Exception:
+            return None, ""
+
+    @staticmethod
+    def _version_tuple(text):
+        nums = []
+        for part in str(text or "").replace("-", ".").split("."):
+            if part.isdigit():
+                nums.append(int(part))
+            elif nums:
+                break
+            if len(nums) == 3:
+                break
+        return tuple(nums) if nums else None
+
+    @classmethod
+    def _core_version(cls):
+        """BookOasis 앱 루트의 VERSION("dashboard") - 읽기만 한다."""
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        for path in (os.path.join(os.getcwd(), "VERSION"),
+                     os.path.normpath(os.path.join(here, "..", "..", "..", "VERSION"))):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        key, sep, value = line.strip().partition(":")
+                        if sep and key.strip().strip('"') == "dashboard":
+                            return cls._version_tuple(value.strip().strip(",").strip('"'))
+            except Exception:
+                continue
+        return None
+
+    def _books_table_rows(self, gw, engine):
+        """books 테이블이 있는지와 대략적인 권수 (MariaDB 통계값, 전체 COUNT를 하지 않는다)."""
+        if engine in ("mariadb", "mysql"):
+            rows = gw.fetch_all(
+                "SELECT table_rows FROM information_schema.tables "
+                "WHERE table_schema = DATABASE() AND table_name = 'books'")
+            return (True, int(_row(rows[0], "table_rows", 0) or 0)) if rows else (False, 0)
+        return True, None
+
+    def _index_status(self):
+        targets, engine, engine_ver = [], None, ""
+        for db in INDEX_TARGETS:
+            item = {"db": db, "label": {"general": "일반 도서", "adult": "성인 도서"}[db]}
+            try:
+                gw = self.get_db_gateway(db)
+                if engine is None:
+                    engine, engine_ver = self._engine_info(gw)
+                exists_table, rows = self._books_table_rows(gw, engine)
+                item.update(table=exists_table, rows=rows, exists=self._has_fast_index(gw, db) if exists_table else False)
+                try:
+                    sc = gw.fetch_all("SELECT COUNT(*) AS n FROM libraries WHERE scan_status = 'scanning'")
+                    item["scanning"] = int(_row(sc[0], "n", 0) or 0) if sc else 0
+                except Exception:
+                    item["scanning"] = None
+            except Exception as e:
+                item.update(table=False, exists=False, error=str(e)[:200])
+            item["created_by_plugin"] = bool(self._index_marker(db))
+            targets.append(item)
+
+        core = self._core_version()
+        ver = self._version_tuple(engine_ver)
+        reason = ""
+        if engine == "sqlite":
+            reason = ("SQLite는 인덱스를 만드는 동안 쓰기가 멈춰 스캔 저장 오류가 날 수 있어 여기서는 만들지 않습니다. "
+                      "BookOasis 3.2.4 업데이트 때 자동으로 만들어집니다.")
+        elif engine == "mysql":
+            reason = "MySQL은 지원하지 않습니다(MariaDB 10.3 이상 전용)."
+        elif engine != "mariadb":
+            reason = "DB 종류를 확인하지 못했습니다."
+        elif not ver or ver < (10, 3):
+            reason = f"MariaDB 10.3 이상이 필요합니다(현재 {engine_ver})."
+        missing = [t for t in targets if t.get("table") and not t.get("exists")]
+        can_create = not reason and bool(missing)
+        if not reason and not missing:
+            reason = "필요한 인덱스가 이미 있습니다."
+        can_drop = (engine == "mariadb" and core is not None and core < CORE_INDEX_VERSION
+                    and any(t.get("exists") and t.get("created_by_plugin") for t in targets))
+        job = self._cget("indexjob") or {}
+        if job.get("running") and time.time() - float(job.get("started") or 0) > INDEX_JOB_MAX:
+            job["running"] = False  # 프로세스가 죽어 남은 표시
+        return {
+            "engine": engine, "engine_version": engine_ver,
+            "core_version": ".".join(str(x) for x in core) if core else None,
+            "targets": targets, "can_create": can_create and not job.get("running"),
+            "can_drop": can_drop and not job.get("running"), "reason": reason, "job": job,
+        }
+
+    def _start_index_job(self, mode, user_id):
+        """mode: 'create' | 'drop'. 뒤에서 실행하고 바로 돌아온다 (요청 시간 초과 방지)."""
+        status = self._index_status()
+        if mode == "create" and not status["can_create"]:
+            return {"success": False, "error": status["reason"] or "지금은 만들 수 없습니다.", "index": status}
+        if mode == "drop" and not status["can_drop"]:
+            return {"success": False, "error": "제거할 수 있는 인덱스가 없습니다(이 플러그인이 만들었고 코어가 3.2.4 미만일 때만 제거).",
+                    "index": status}
+        with _LOCK:
+            job = self._cget("indexjob") or {}
+            if job.get("running") and time.time() - float(job.get("started") or 0) < INDEX_JOB_MAX:
+                return {"success": False, "error": "이미 진행 중입니다.", "index": status}
+            job = {"running": True, "mode": mode, "started": time.time(), "by": user_id, "results": []}
+            self._cset("indexjob", job, 86400)
+
+        if mode == "create":
+            todo = [t["db"] for t in status["targets"] if t.get("table") and not t.get("exists")]
+        else:
+            todo = [t["db"] for t in status["targets"] if t.get("exists") and t.get("created_by_plugin")]
+
+        def worker():
+            results = []
+            for db in todo:
+                results.append(self._run_index_ddl(db, mode, user_id))
+                job_now = dict(job, results=results)
+                self._cset("indexjob", job_now, 86400)
+            done = dict(job, running=False, finished=time.time(), results=results)
+            self._cset("indexjob", done, 86400)
+
+        threading.Thread(target=worker, name="gnb-index-job", daemon=True).start()
+        return {"success": True, "started": True, "targets": todo}
+
+    def _run_index_ddl(self, db, mode, user_id):
+        sql = INDEX_CREATE_SQL if mode == "create" else INDEX_DROP_SQL
+        started = time.time()
+        gw = self.get_db_gateway(db)
+        last_error = ""
+        for attempt in range(1, INDEX_RETRIES + 1):
+            try:
+                gw.execute(sql)
+                exists = self._has_fast_index(gw, db)
+                ok = exists if mode == "create" else not exists
+                if not ok:
+                    raise RuntimeError("실행 후 확인 결과가 다릅니다")
+                if mode == "create":
+                    self._set_index_marker(db, {"created_at": time.time(), "by": user_id})
+                else:
+                    self._set_index_marker(db, None)
+                self._cdel(f"struct:{db}")  # 빠른 조회 사용 여부를 바로 다시 판단
+                print(f"[group_new_books] index {mode} ok ({db}) in {time.time() - started:.2f}s, attempt {attempt}")
+                return {"db": db, "ok": True, "elapsed": round(time.time() - started, 2), "attempts": attempt}
+            except Exception as e:
+                last_error = str(e)[:300]
+                busy = "1205" in last_error or "lock wait" in last_error.lower() or "nowait" in last_error.lower()
+                print(f"[group_new_books] index {mode} attempt {attempt} failed ({db}): {last_error}")
+                if not busy:
+                    break  # 잠금 충돌이 아닌 오류는 다시 시도하지 않는다
+                time.sleep(INDEX_RETRY_GAP)
+        return {"db": db, "ok": False, "elapsed": round(time.time() - started, 2), "error": last_error,
+                "busy": "1205" in last_error or "lock wait" in last_error.lower()}
 
     # ================================================================ 홈 위젯 데이터
     def get_dashboard_data(self, db_type, limit=20):
@@ -633,8 +866,9 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
                 from services.content_rating_service import ContentRatingService
                 adult_keywords = ContentRatingService.get_adult_keywords()
                 level_fn = ContentRatingService.compute_effective_level
-            except Exception as e:  # 코어 버전에 따라 없을 수 있음 - 등급 0으로 두지 않고 '모름'으로
-                print(f"[group_new_books] content rating unavailable: {e}")
+            except Exception as e:  # 코어 버전에 따라 없을 수 있음 - 필터를 끄지 않고 보수적인 자체 판정으로
+                print(f"[group_new_books] content rating service unavailable, using fallback: {e}")
+                level_fn = _fallback_level
         out = {}
         for lib in lib_ids:
             books = self._recent_books(gw, db_type, lib, fetch_n, since, fast=struct.get("fast_index"))

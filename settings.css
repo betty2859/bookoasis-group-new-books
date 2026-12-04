@@ -66,3 +66,14 @@
   border: 1px solid rgba(var(--app-panel-border-rgb), 0.2); background: transparent; color: var(--app-text-primary); }
 .gnbs__btn:hover { border-color: var(--app-accent); }
 .gnbs__btn:disabled { opacity: 0.5; cursor: progress; }
+.gnbs__index { margin-top: 0.7rem; padding: 0.7rem 0.8rem; border-radius: 6px; background: rgba(var(--app-panel-rgb), 0.5);
+  border: 1px solid rgba(var(--app-panel-border-rgb), 0.1); font-size: 0.8rem; color: var(--app-text-secondary); }
+.gnbs__index-head { margin-bottom: 0.4rem; color: var(--app-text-primary); }
+.gnbs__index-head code { font-size: 0.74rem; color: var(--app-text-muted); margin-left: 4px; }
+.gnbs__index-body { display: flex; flex-direction: column; gap: 3px; line-height: 1.5; }
+.gnbs__index-body .ok { color: #34d399; }
+.gnbs__index-body .bad { color: #f87171; }
+.gnbs__index-body .muted { color: var(--app-text-muted); }
+.gnbs__index-btns { display: flex; gap: 8px; margin-top: 0.6rem; }
+.gnbs__index-btns:not(:has(button:not([hidden]))) { display: none; }
+.gnbs__btn--primary { background: var(--app-accent); border-color: var(--app-accent); color: #fff; }
