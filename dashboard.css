@@ -42,6 +42,13 @@ button { font: inherit; }
   scrollbar-width: none; -ms-overflow-style: none;
 }
 .gnb__track::-webkit-scrollbar { display: none; }
+/* 마우스로 끌어 넘기기 */
+@media (hover: hover) and (pointer: fine) { .gnb__track { cursor: grab; } }
+.gnb__track.is-dragging { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+.gnb__track.is-dragging * { pointer-events: none; }
+@media (hover: hover) and (pointer: fine) { .gnb-cf { cursor: grab; } }
+.gnb-cf.is-dragging { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+.gnb-cf.is-dragging * { pointer-events: none; }
 .gnb__placeholder { height: calc(var(--gnb-w) * 233 / 160 + 1rem); }
 
 /* ---------- 카드 (.book-card + .book-card--hide-title) ---------- */

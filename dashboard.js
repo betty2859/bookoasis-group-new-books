@@ -153,7 +153,7 @@ async function refresh(silent) {
 var timer = null;
 var quickTries = 0;
 function userBusy() {
-  return !!floating || !!root.querySelector('.gnb-prefs') ||
+  return !!floating || motion > 0 || !!root.querySelector('.gnb-prefs') ||
     (shadowRoot.activeElement && shadowRoot.activeElement.tagName === 'SELECT');
 }
 function schedule() {
@@ -580,8 +580,92 @@ function makeCard(book, group, opts) {
 }
 
 function scrollBy(track, dir) {
+  if (track._gnbStop) track._gnbStop(); // 관성으로 미끄러지는 중이면 멈추고 화살표대로
   var amount = track.clientWidth * 0.7; // 코어 scrollRow()와 같은 이동량
   track.scrollBy({ left: dir === 'left' ? -amount : amount, behavior: 'smooth' });
+}
+
+// 마우스로 줄을 잡아 끌기 + 놓으면 관성으로 미끄러짐 (터치는 브라우저 기본 스크롤을 그대로 쓴다)
+// - 6px 넘게 움직여야 끌기로 본다: 그보다 적으면 평소처럼 클릭(상세 열기·읽기·즐겨찾기)
+// - 끌고 난 직후의 클릭 한 번은 버려서 책이 열리지 않게 한다
+var motion = 0; // 끌기·관성 중인 줄 수 (자동 새로고침 미룸)
+var DRAG_START = 6, FRICTION = 0.94, MIN_V = 0.02, MAX_V = 6;
+function dragScroll(tr) {
+  var down = null, dragging = false, samples = [], raf = 0, suppress = false;
+  function setMoving(on) {
+    if (on === !!tr._gnbMoving) return;
+    tr._gnbMoving = on;
+    motion += on ? 1 : -1;
+    tr.style.scrollBehavior = on ? 'auto' : '';
+  }
+  function stop() {
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    if (!dragging) setMoving(false);
+  }
+  tr._gnbStop = stop;
+  function onMove(e) {
+    if (!down || e.pointerId !== down.id) return;
+    var dx = e.clientX - down.x;
+    if (!dragging) {
+      if (Math.abs(dx) < DRAG_START) return;
+      dragging = true;
+      setMoving(true);
+      tr.classList.add('is-dragging');
+      try { tr.setPointerCapture(e.pointerId); } catch (err) { /* 무시 */ }
+      closeFloating();
+    }
+    e.preventDefault();
+    tr.scrollLeft = down.left - dx;
+    var t = performance.now();
+    samples.push({ t: t, x: e.clientX });
+    while (samples.length > 2 && t - samples[0].t > 100) samples.shift();
+  }
+  function onUp(e) {
+    if (!down || e.pointerId !== down.id) return;
+    down = null;
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('pointerup', onUp, true);
+    window.removeEventListener('pointercancel', onUp, true);
+    if (!dragging) return;
+    dragging = false;
+    tr.classList.remove('is-dragging');
+    try { tr.releasePointerCapture(e.pointerId); } catch (err) { /* 무시 */ }
+    suppress = true;
+    setTimeout(function () { suppress = false; }, 0);
+    // 마지막 0.1초 동안의 속도(px/ms)로 관성
+    var v = 0;
+    if (samples.length > 1) {
+      var a = samples[0], b = samples[samples.length - 1];
+      if (performance.now() - b.t < 80 && b.t > a.t) v = (a.x - b.x) / (b.t - a.t);
+    }
+    samples = [];
+    v = Math.max(-MAX_V, Math.min(MAX_V, v));
+    if (Math.abs(v) < MIN_V * 5) { setMoving(false); return; }
+    var last = performance.now();
+    function step(now) {
+      var dt = Math.min(48, now - last); last = now;
+      var before = tr.scrollLeft;
+      tr.scrollLeft = before + v * dt;
+      v *= Math.pow(FRICTION, dt / 16);
+      var atEdge = tr.scrollLeft === before; // 끝에 닿음
+      if (Math.abs(v) < MIN_V || atEdge || !tr.isConnected) { raf = 0; setMoving(false); return; }
+      raf = requestAnimationFrame(step);
+    }
+    raf = requestAnimationFrame(step);
+  }
+  tr.addEventListener('pointerdown', function (e) {
+    stop();
+    if (e.pointerType !== 'mouse' || e.button !== 0) return; // 터치·펜은 기본 스크롤
+    if (tr.scrollWidth <= tr.clientWidth + 1) return;       // 넘칠 게 없으면 끌기 없음
+    down = { id: e.pointerId, x: e.clientX, left: tr.scrollLeft };
+    samples = [{ t: performance.now(), x: e.clientX }];
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onUp, true);
+  });
+  tr.addEventListener('click', function (e) { if (suppress) { e.stopPropagation(); e.preventDefault(); suppress = false; } }, true);
+  tr.addEventListener('dragstart', function (e) { e.preventDefault(); }); // 표지 이미지 끌어가기 막기
+  tr.addEventListener('wheel', stop, { passive: true });
 }
 // 책이 많으면(제한 없음) 처음 30권만 만들고, 줄을 오른쪽으로 넘길 때 30권씩 이어 붙인다
 var CHUNK = 30;
@@ -597,6 +681,7 @@ function progressive(scroller, total, add) {
 function track(books, group, wrap) {
   var tr = el('div', 'gnb__track');
   progressive(tr, books.length, function (i) { tr.appendChild(wrap ? wrap(books[i], i) : makeCard(books[i], group)); });
+  dragScroll(tr);
   return tr;
 }
 
@@ -684,18 +769,53 @@ var STYLE_RENDERERS = {
       wheelLock = now;
       move(d > 0 ? 1 : -1);
     }, { passive: false });
-    var sx = null;
-    box.addEventListener('pointerdown', function (e) { sx = e.clientX; dragged = false; });
-    box.addEventListener('pointerup', function (e) {
-      if (sx === null) return;
-      var dx = e.clientX - sx;
-      sx = null;
-      if (Math.abs(dx) > 40) {
-        dragged = true;
-        move(dx < 0 ? Math.max(1, Math.round(-dx / Math.max(step, 40))) : -Math.max(1, Math.round(dx / Math.max(step, 40))));
-        setTimeout(function () { dragged = false; }, 0);
+    // 끌기: 끄는 동안 표지가 한 칸씩 따라 넘어가고, 빠르게 튕기고 놓으면 속도만큼 더 넘어간다
+    var drag = null;
+    function cfUnit() { return Math.max(40, Math.min(step || 60, 90)); }
+    function cfEnd(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var d = drag; drag = null;
+      window.removeEventListener('pointermove', cfMove, true);
+      window.removeEventListener('pointerup', cfEnd, true);
+      window.removeEventListener('pointercancel', cfEnd, true);
+      if (!d.moving) return;
+      motion -= 1;
+      box.classList.remove('is-dragging');
+      dragged = true;
+      setTimeout(function () { dragged = false; }, 0);
+      if (e.type === 'pointercancel') return;
+      var v = 0, a = d.samples[0], b = d.samples[d.samples.length - 1];
+      if (d.samples.length > 1 && performance.now() - b.t < 80 && b.t > a.t) v = (a.x - b.x) / (b.t - a.t);
+      var extra = Math.round(Math.max(-8, Math.min(8, v * 180 / cfUnit())));
+      if (extra) move(extra);
+    }
+    function cfMove(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var dx = e.clientX - drag.x;
+      if (!drag.moving) {
+        if (Math.abs(dx) < 8) return;
+        drag.moving = true;
+        motion += 1;
+        box.classList.add('is-dragging');
+        closeFloating();
       }
+      if (e.cancelable) e.preventDefault();
+      var t = performance.now();
+      drag.samples.push({ t: t, x: e.clientX });
+      while (drag.samples.length > 2 && t - drag.samples[0].t > 100) drag.samples.shift();
+      var target = Math.max(0, Math.min(books.length - 1, drag.start + Math.round(-dx / cfUnit())));
+      if (target !== idx) { idx = target; layout(); }
+    }
+    box.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0 || drag) return;
+      dragged = false;
+      drag = { id: e.pointerId, x: e.clientX, start: idx, moving: false, samples: [{ t: performance.now(), x: e.clientX }] };
+      window.addEventListener('pointermove', cfMove, true);
+      window.addEventListener('pointerup', cfEnd, true);
+      window.addEventListener('pointercancel', cfEnd, true);
     });
+    box.addEventListener('dragstart', function (e) { e.preventDefault(); });
+    box.addEventListener('click', function (e) { if (dragged) { e.stopPropagation(); e.preventDefault(); } }, true);
     var lastW = 0;
     var ro = new ResizeObserver(function () {
       var w = box.clientWidth;
@@ -789,6 +909,7 @@ var STYLE_RENDERERS = {
       }
       cards.appendChild(makeCard(books[i], group));
     });
+    dragScroll(tr);
     wrap.appendChild(tr);
     return { node: wrap, nav: function (d) { scrollBy(tr, d); } };
   },

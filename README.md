@@ -119,6 +119,13 @@ CREATE INDEX IF NOT EXISTS idx_books_library_created ON media_general.books (lib
 CREATE INDEX IF NOT EXISTS idx_books_library_created ON media_adult.books (library_id, created_at);
 ```
 
+## 마우스로 끌어 넘기기 (v0.6.5+)
+
+- 가로 줄(기본·히어로·책장·랭킹·3D 책·타임라인)은 표지를 **잡고 끌면** 따라 움직이고, **빠르게 튕기고 놓으면 관성**으로 미끄러집니다. 누르면 바로 멈춥니다.
+- 커버플로는 끄는 동안 한 권씩 따라 넘어가고, 튕기면 속도만큼 더 넘어갑니다.
+- 6px 이상 움직여야 끌기로 봅니다 — 그냥 클릭하면 평소처럼 상세/읽기/즐겨찾기가 됩니다. 끈 뒤에는 책이 열리지 않습니다.
+- 터치 화면은 브라우저 기본 스크롤을 그대로 씁니다. 화살표 버튼도 그대로 있습니다.
+
 ## 기간 기준 시각 (v0.6.4+)
 
 '최근 N일'과 NEW/+N권 배지는 **DB 시계**를 기준으로 자릅니다(코어와 같은 방식). 책의 추가 시각은 DB 기본값(`CURRENT_TIMESTAMP`)으로 기록되는데 SQLite는 항상 UTC라, 컨테이너에 `TZ=Asia/Seoul`을 준 경우 예전 버전은 기간이 9시간 짧게 잘렸습니다.
