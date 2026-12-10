@@ -13,9 +13,12 @@
 계약: docs/guide_plugins.md §5-1 home_widget(+dashboard.html/css/js), §6 run_context_menu_action(위젯↔서버 RPC).
 """
 import hashlib
+import html
 import json
+import re
 import threading
 import time
+from collections import OrderedDict
 
 from plugins.metadata.base import BaseMetadataProvider
 
@@ -27,6 +30,7 @@ except Exception:  # pragma: no cover
 PLUGIN_ID = "group_new_books"
 UNGROUPED_KEY = "__ungrouped__"
 UNGROUPED_NAMES = {"미분류", "ungrouped", "기타"}
+COUNT_CAP = 5000            # 요약 바: 카테고리당 최근 7일 최대 N행만 센다 (넘으면 "5,000+")
 SCAN_WINDOW = 1000          # 그룹당 최근 N권 안에서 시리즈 대표를 고른다 (코어와 같은 기본값)
 MAX_CAP = 1000              # 그룹당 최대 권수 상한 (홈 로딩 속도 보호)
 ZERO_CAP = 300              # 이전 버전에서 "0 = 제한 없음"으로 저장해 둔 값은 이 상한으로 바꿔 읽는다
@@ -107,6 +111,60 @@ class _MemCache:
 
 _MEM = _MemCache()
 _LOCK = threading.Lock()
+
+# 표지 미리보기: 책 정보 짧은 캐시(개수 제한) + 사용자별 요청 속도 제한
+PREVIEW_TTL = 600
+PREVIEW_MAX = 2000
+PREVIEW_RATE = (40, 20)      # 20초에 40번까지
+PREVIEW_SUMMARY = 240        # 줄거리 앞부분만
+_PREVIEW = OrderedDict()
+_PREVIEW_LOCK = threading.Lock()
+_RATE = {}
+_TAG_RE = re.compile(r"<[^>]+>")
+_BLOCK_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+_SPACE_RE = re.compile(r"\s+")
+
+
+def _preview_get(key):
+    with _PREVIEW_LOCK:
+        hit = _PREVIEW.get(key)
+        if not hit or hit[0] < time.time():
+            _PREVIEW.pop(key, None)
+            return None
+        _PREVIEW.move_to_end(key)
+        return hit[1]
+
+
+def _preview_set(key, value):
+    with _PREVIEW_LOCK:
+        _PREVIEW[key] = (time.time() + PREVIEW_TTL, value)
+        _PREVIEW.move_to_end(key)
+        while len(_PREVIEW) > PREVIEW_MAX:
+            _PREVIEW.popitem(last=False)
+
+
+def _rate_ok(user_id):
+    limit, window = PREVIEW_RATE
+    now = time.time()
+    with _PREVIEW_LOCK:
+        if len(_RATE) > 5000:
+            for k in [k for k, v in _RATE.items() if not v or v[-1] < now - window]:
+                _RATE.pop(k, None)
+        hits = [t for t in _RATE.get(user_id, []) if t > now - window]
+        if len(hits) >= limit:
+            _RATE[user_id] = hits
+            return False
+        hits.append(now)
+        _RATE[user_id] = hits
+        return True
+
+
+def _plain(text, limit):
+    """줄거리 등: 태그·엔티티를 걷어낸 짧은 평문 (화면에는 textContent로만 넣는다)."""
+    if not text:
+        return ""
+    s = _SPACE_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", _BLOCK_RE.sub(" ", str(text))))).strip()
+    return s if len(s) <= limit else s[:limit].rstrip() + "…"
 _RUNNING = {}
 
 STYLES = {
@@ -211,6 +269,10 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         {"key": "SHOW_PROGRESS", "label": "읽기 진행 막대", "type": "checkbox", "default": True},
         {"key": "HIDE_READ", "label": "다 읽은 책 숨기기(기본값)", "type": "checkbox", "default": False},
         {"key": "ALLOW_USER_PREFS", "label": "사용자별 '내 홈 설정' 허용", "type": "checkbox", "default": True},
+        {"key": "SUMMARY_BAR", "label": "맨 위 요약 바 (24시간·7일 추가 권수)", "type": "checkbox", "default": True},
+        {"key": "HOVER_PREVIEW", "label": "표지에 마우스를 올리면 간단 정보", "type": "checkbox", "default": True},
+        {"key": "ROW_FILTERS", "label": "줄에 마우스를 올리면 필터 칩", "type": "checkbox", "default": True},
+        {"key": "DAILY_PICK", "label": "오늘의 한 권", "type": "checkbox", "default": True},
         {"key": "RATING_FILTER", "label": "내 등급보다 높은 책은 홈에서 숨기기", "type": "checkbox", "default": True},
         {"key": "CACHE_TTL", "label": "자동 갱신 간격(초)", "type": "number", "default": 300},
         {"key": "REFRESH_DELAY", "label": "스캔 변경 묶음 간격(초)", "type": "number", "default": 30},
@@ -285,6 +347,9 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
             self._save_prefs(db_type, user_id, {})
             return {"success": True, "prefs": {}}
 
+        if action_id == "gnb.preview":
+            return self._preview(db_type, user_id, role, context)
+
         if action_id == "gnb.admin.load":
             if role != "admin":
                 return {"success": False, "error": "관리자만 사용할 수 있습니다."}
@@ -329,6 +394,76 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
                     "status": self._status_view(db_type, struct)}
 
         return {"success": False, "error": f"알 수 없는 동작입니다: {action_id}"}
+
+    # ================================================================ 표지 미리보기 (마우스 올리기)
+    def _preview(self, db_type, user_id, role, context):
+        """책 한 권의 저자·출판사·장르·줄거리 앞부분. 홈 목록과 같은 기준으로 막는다:
+        삭제된 책, 권한 없는 카테고리, 내 등급보다 높은 책은 '볼 수 없음'으로 같은 답 (있는지 여부도 흘리지 않음)."""
+        if db_type not in ("general", "adult"):
+            return {"success": False, "error": "지원하지 않는 보관함입니다."}
+        cfg = self._config(db_type)
+        if not (_to_bool(cfg.get("HOVER_PREVIEW"), True) or _to_bool(cfg.get("DAILY_PICK"), True)):
+            return {"success": False, "error": "미리보기가 꺼져 있습니다."}
+        try:
+            book_id = int(context.get("book_id"))
+        except (TypeError, ValueError):
+            return {"success": False, "error": "잘못된 요청입니다."}
+        if book_id <= 0:
+            return {"success": False, "error": "잘못된 요청입니다."}
+        if not _rate_ok(f"{user_id}:{role}"):
+            return {"success": False, "error": "잠시 후 다시 시도해 주세요.", "rate_limited": True}
+
+        denied = {"success": False, "error": "볼 수 없는 도서입니다."}
+        key = f"{db_type}:{book_id}"
+        info = _preview_get(key)
+        if info is None:
+            gw = self.get_db_gateway(db_type)
+            row = None
+            for cols in ("id, library_id, author, publisher, summary, genre, books_lv, tags",
+                         "id, library_id, genre, books_lv, tags"):  # 오래된 스키마 대비
+                try:
+                    rows = gw.fetch_all(
+                        f"SELECT {cols} FROM books WHERE id = ? AND COALESCE(is_deleted, 0) = 0", (book_id,)) or []
+                    row = rows[0] if rows else None
+                    break
+                except Exception as e:
+                    print(f"[group_new_books] preview query fallback: {e}")
+            if row is None:
+                return denied
+            level = None
+            try:
+                from services.content_rating_service import ContentRatingService
+                level = ContentRatingService.compute_effective_level(
+                    _row(row, "books_lv"), _row(row, "genre"), _row(row, "tags"),
+                    ContentRatingService.get_adult_keywords())
+            except Exception:
+                level = _fallback_level(_row(row, "books_lv"), _row(row, "genre"), _row(row, "tags"), None)
+            info = {
+                "library_id": _row(row, "library_id"),
+                "level": level,
+                "author": _plain(_row(row, "author"), 120),
+                "publisher": _plain(_row(row, "publisher"), 80),
+                "genre": _plain(_row(row, "genre"), 80),
+                "summary": _plain(_row(row, "summary"), PREVIEW_SUMMARY),
+            }
+            _preview_set(key, info)
+
+        if role != "admin":
+            gw = self.get_db_gateway(db_type)
+            try:
+                ok = gw.fetch_all(
+                    "SELECT 1 AS ok FROM user_category_permissions WHERE user_id = ? AND library_id = ? AND has_access = 1",
+                    (user_id, info["library_id"])) or []
+            except Exception:
+                ok = []
+            if not ok:
+                return denied
+            # 줄거리는 표지보다 많은 정보라, 목록 등급 필터 설정과 상관없이 항상 등급을 지킨다
+            max_level = self._user_rating_max(role)
+            if max_level is not None and info.get("level") is not None and int(info["level"]) > max_level:
+                return denied
+        return {"success": True, "book_id": book_id, "author": info["author"], "publisher": info["publisher"],
+                "genre": info["genre"], "summary": info["summary"]}
 
     # ================================================================ 빠른 조회 인덱스 만들기 (관리자 버튼)
     # 안전 원칙
@@ -572,7 +707,7 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
 
         # 필요한 카테고리 목록 (공유 캐시 / 없으면 지금 계산 / 오래됐으면 뒤에서 갱신)
         needed = sorted({l["id"] for sel in selection for l in (libs_by_unit.get(sel["key"]) or [])})
-        lists, refreshing, oldest = self._library_lists(db_type, needed, cfg)
+        lists, refreshing, oldest, counts = self._library_lists(db_type, needed, cfg)
 
         title_fmt = str(cfg.get("TITLE_FORMAT") or "{group} 신규 추가 도서")
         fetch_n = min(per_group * 2, MAX_CAP * 2)
@@ -615,10 +750,21 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
             "refreshing": bool(refreshing),
             "built_at": oldest,
         }
+        features = {k: _to_bool(cfg.get(k), True) for k in ("SUMMARY_BAR", "HOVER_PREVIEW", "ROW_FILTERS", "DAILY_PICK")}
+        meta["features"] = {"summary": features["SUMMARY_BAR"], "preview": features["HOVER_PREVIEW"] and db_type in ("general", "adult"),
+                            "filters": features["ROW_FILTERS"], "pick": features["DAILY_PICK"]}
+        if features["SUMMARY_BAR"]:
+            max_level = self._user_rating_max(role) if _to_bool(cfg.get("RATING_FILTER"), True) else None
+            meta["summary"] = self._summary_for(selection, libs_by_unit, counts, max_level)
+        if features["DAILY_PICK"]:
+            # 사용자·날짜마다 바뀌는 씨앗 (사용자 ID 자체는 보내지 않는다)
+            meta["pick_seed"] = _hash([PLUGIN_ID, "pick", db_type, user_id, role, time.strftime("%Y-%m-%d")])
+            meta["pick_day"] = time.strftime("%Y-%m-%d")
         items = [meta] + group_items
         self._apply_user_state(db_type, items, user_id, role, cfg, prefs, per_group)
         meta["sig"] = _hash([[g["key"], g["style"], [(b["id"], b.get("is_favorite"), b.get("progress"))
-                                                        for b in g["books"]]] for g in items[1:]] + [layout])
+                                                        for b in g["books"]]] for g in items[1:]] +
+                            [layout, meta.get("summary"), meta.get("pick_day"), meta.get("features")])
         return {"success": True, "items": items}
 
     # ================================================================ 공유 캐시 (메모리 + Redis)
@@ -714,7 +860,7 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         """카테고리 목록 내용에 영향을 주는 설정만 묶은 서명 - 바뀌면 새로 계산한다."""
         per_group, _since, mode, days = self._limits(cfg)
         return _hash([mode, days, per_group, _to_bool(cfg.get("SHOW_RECENT_BADGE"), True),
-                      _to_int(cfg.get("BADGE_DAYS"), 7, 1, 365)])
+                      _to_int(cfg.get("BADGE_DAYS"), 7, 1, 365), _to_bool(cfg.get("SUMMARY_BAR"), True), 2])
 
     def _library_lists(self, db_type, lib_ids, cfg):
         """카테고리별 최신 목록을 돌려준다: {lib_id: [book, ...]}, 뒤에서 갱신 중인지, 가장 오래된 계산 시각.
@@ -725,12 +871,13 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         sig = self._lib_sig(cfg)
         if ttl == 0:
             fresh = self._query_libraries(db_type, lib_ids, cfg)
-            return fresh, False, time.time()
+            return fresh, False, time.time(), self._query_counts(db_type, lib_ids, cfg)
 
         dirty = self._cget(f"dirty:{db_type}") or {}
         all_dirty = float(dirty.get("*") or 0)
         now = time.time()
         out, missing, stale = {}, [], []
+        counts = {}
         oldest = None
         for lib in lib_ids:
             entry = self._cget(f"lib:{db_type}:{lib}:{sig}")
@@ -738,6 +885,8 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
                 missing.append(lib)
                 continue
             out[lib] = entry.get("books") or []
+            if isinstance(entry.get("counts"), dict):
+                counts[lib] = entry["counts"]
             built = float(entry.get("t") or 0)
             oldest = built if oldest is None else min(oldest, built)
             changed = max(all_dirty, float(dirty.get(str(lib)) or 0))
@@ -748,12 +897,14 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
             for lib in missing:
                 entry = self._cget(f"lib:{db_type}:{lib}:{sig}") or {}
                 out[lib] = entry.get("books") or []
+                if isinstance(entry.get("counts"), dict):
+                    counts[lib] = entry["counts"]
             if built_now and oldest is None:
                 oldest = now
         refreshing = False
         if stale:
             refreshing = self._schedule_refresh(db_type, stale, cfg)
-        return out, refreshing, oldest
+        return out, refreshing, oldest, counts
 
     def _schedule_refresh(self, db_type, lib_ids, cfg):
         """뒤에서 한 번만 다시 계산한다. 같은 세션의 갱신이 돌고 있거나, 마지막 갱신 뒤
@@ -794,9 +945,13 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
             self._cset(status_key, st, 86400 * 7)
         try:
             lists = self._query_libraries(db_type, lib_ids, cfg)
+            counts = self._query_counts(db_type, lib_ids, cfg)
             for lib, books in lists.items():
                 # 저장 시각은 '조회를 시작한 시각' - 조회 중에 들어온 스캔 표시는 다음 갱신 대상으로 남는다
-                self._cset(f"lib:{db_type}:{lib}:{sig}", {"t": started, "books": books}, LIB_TTL)
+                entry = {"t": started, "books": books}
+                if lib in counts:
+                    entry["counts"] = counts[lib]
+                self._cset(f"lib:{db_type}:{lib}:{sig}", entry, LIB_TTL)
         except Exception as e:
             print(f"[group_new_books] refresh failed ({db_type}): {e}")
             if record_status:
@@ -894,6 +1049,107 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
                 self._annotate_badges(gw, db_type, books, badge_cutoff, badge_days)
             out[lib] = books
         return out
+
+    def _query_counts(self, db_type, lib_ids, cfg):
+        """요약 바용: 카테고리마다 최근 24시간 / 7일 추가 권수를 '등급별로' 센다 {lib: {"lv": {"15": [n24, n7]}, "cap": bool}}.
+        - 사용자마다 볼 수 있는 등급까지만 더하므로 숨겨진 책 수가 새지 않는다.
+        - 코어 권장 모양(카테고리 하나, ORDER BY created_at DESC, id DESC)으로 최근 7일만, 카테고리당 최대 COUNT_CAP행.
+        - 실패하면 빈 값 (요약 바만 숨겨지고 목록은 그대로)."""
+        if not _to_bool(cfg.get("SUMMARY_BAR"), True):
+            return {}
+        gw = self.get_db_gateway(db_type)
+        c7 = self._db_cutoff(gw, 7)
+        c1 = self._db_cutoff(gw, 1)
+        if not c7 or not c1:
+            return {}
+        level_fn, kw = None, None
+        if db_type in ("general", "adult"):
+            table, cols = "books", "created_at, books_lv, genre, tags"
+            try:
+                from services.content_rating_service import ContentRatingService
+                kw = ContentRatingService.get_adult_keywords()
+                level_fn = ContentRatingService.compute_effective_level
+            except Exception:
+                level_fn = _fallback_level
+        elif db_type in ("audiobook", "video"):
+            table, cols = ("audiobooks" if db_type == "audiobook" else "videos"), "created_at"
+        else:
+            return {}
+        out = {}
+        for lib in lib_ids:
+            try:
+                rows = gw.fetch_all(
+                    f"SELECT {cols} FROM {table} b WHERE b.library_id = ? AND COALESCE(b.is_deleted, 0) = 0 "
+                    f"AND b.created_at >= ? ORDER BY b.created_at DESC, b.id DESC LIMIT ?",
+                    (lib, c7, COUNT_CAP + 1)) or []
+            except Exception as e:
+                print(f"[group_new_books] count skipped ({db_type}:{lib}): {e}")
+                continue
+            capped = len(rows) > COUNT_CAP
+            exact = None
+            if capped:  # 상한을 넘은 카테고리만: 등급 상관없는 정확한 전체 수 (인덱스 범위 COUNT)
+                try:
+                    n7 = gw.fetch_all(f"SELECT COUNT(*) AS n FROM {table} b WHERE b.library_id = ? AND COALESCE(b.is_deleted, 0) = 0 "
+                                      f"AND b.created_at >= ?", (lib, c7)) or []
+                    n1 = gw.fetch_all(f"SELECT COUNT(*) AS n FROM {table} b WHERE b.library_id = ? AND COALESCE(b.is_deleted, 0) = 0 "
+                                      f"AND b.created_at >= ?", (lib, c1)) or []
+                    exact = [int(_row(n1[0], "n", 0) or 0), int(_row(n7[0], "n", 0) or 0)]
+                except Exception as e:
+                    print(f"[group_new_books] exact count skipped ({db_type}:{lib}): {e}")
+            lv = {}
+            for r in rows[:COUNT_CAP]:
+                if level_fn is not None:
+                    try:
+                        key = str(int(level_fn(_row(r, "books_lv", 1), _row(r, "genre", 2), _row(r, "tags", 3), kw)))
+                    except Exception:
+                        key = str(_FALLBACK_LV)
+                else:
+                    key = "0"
+                pair = lv.setdefault(key, [0, 0])
+                pair[1] += 1
+                if str(_row(r, "created_at", 0) or "") >= c1:
+                    pair[0] += 1
+            out[lib] = {"lv": lv, "cap": capped}
+            if exact:
+                out[lib]["all"] = exact
+        return out
+
+    def _summary_for(self, selection, libs_by_unit, counts, max_level):
+        """사용자가 볼 수 있는 카테고리·등급만 더한 요약. 같은 카테고리가 여러 줄에 있어도 한 번만 센다."""
+        def add(lib):
+            c = counts.get(lib) or {}
+            if max_level is None and isinstance(c.get("all"), list):  # 등급 제한 없음: 정확한 전체 수
+                return int(c["all"][0] or 0), int(c["all"][1] or 0), False
+            n24 = n7 = 0
+            for key, pair in (c.get("lv") or {}).items():
+                try:
+                    level = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if max_level is not None and level > max_level:
+                    continue
+                n24 += int(pair[0] or 0)
+                n7 += int(pair[1] or 0)
+            return n24, n7, bool(c.get("cap"))
+        seen, total24, total7, capped, units = set(), 0, 0, False, []
+        for sel in selection:
+            u24 = u7 = 0
+            for l in libs_by_unit.get(sel["key"]) or []:
+                if l["id"] not in counts:
+                    continue
+                n24, n7, cap = add(l["id"])
+                u24 += n24
+                u7 += n7
+                if l["id"] not in seen:
+                    seen.add(l["id"])
+                    total24 += n24
+                    total7 += n7
+                    capped = capped or cap
+            if u24 or u7:
+                units.append({"key": sel["key"], "name": sel["name"], "h24": u24, "d7": u7})
+        if not seen:
+            return None
+        return {"h24": total24, "d7": total7, "capped": capped, "units": units}
 
     def _recent_books(self, gw, db_type, lib_id, limit, since, fast=False):
         params = [lib_id]
@@ -1342,6 +1598,8 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
                 print(f"[group_new_books] badge lookup skipped: {e}")
                 return
         for b in books:
+            if b.get("series_name") and (b.get("library_id"), b.get("series_name")) in stats:
+                b["series_total"] = stats[(b.get("library_id"), b.get("series_name"))][0]
             if str(b.get("created_at") or "") < cutoff:
                 continue
             total, recent = stats.get((b.get("library_id"), b.get("series_name")), (1, 1))
