@@ -269,9 +269,15 @@ button { font: inherit; }
 }
 .gnb-sum__icon { width: 18px; height: 18px; color: var(--app-accent, #3b82f6); flex: none; }
 .gnb-sum__txt { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-.gnb-sum__txt strong { color: var(--app-text-primary, #e5e7eb); font-weight: var(--app-fw-semibold, 600); }
+.gnb-sum__basis {
+  padding: 2px 6px; margin: 0 -2px; border: 0; border-radius: 6px; background: transparent; cursor: pointer;
+  color: var(--app-text-secondary, #d1d5db); font-size: inherit; white-space: nowrap;
+}
+.gnb-sum__basis:hover:not(:disabled) { background: var(--app-bg-secondary, #111827); color: var(--app-text-primary, #e5e7eb); }
+.gnb-sum__basis.on { color: var(--app-text-primary, #e5e7eb); font-weight: var(--app-fw-semibold, 600); cursor: default; }
+.gnb-sum__basis:disabled { cursor: default; opacity: 0.6; }
 .gnb-sum__dot { color: var(--app-text-muted, #9ca3af); }
-.gnb-sum__chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.gnb-sum__chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; flex: 1 1 320px; }
 .gnb-sum__chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; cursor: pointer;
   border: 1px solid var(--app-border, #374151); background: transparent; color: var(--app-text-secondary, #d1d5db);

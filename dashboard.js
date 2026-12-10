@@ -1534,28 +1534,49 @@ function focusGroup(key) {
   void sec.offsetWidth;
   sec.classList.add('is-flash');
 }
-function renderSummary() {
+// 들어올 때마다(새로고침·재접속) 24시간 ↔ 7일 기준을 번갈아 보여 준다. 자동 새로고침 때는 그대로.
+var sumBasis = (function () {
+  var next = store('sum.basis') === '24h' ? '7d' : '24h';
+  store('sum.basis', next);
+  return next;
+})();
+function renderSummary(holder) {
   var sm = data.meta.summary;
   if (!feature('summary') || !sm || !(Number(sm.d7) > 0)) return;
+  var basis = (sumBasis === '24h' && Number(sm.h24) > 0) ? '24h' : '7d';
   var bar = el('div', 'gnb-sum');
   bar.setAttribute('role', 'region');
   bar.setAttribute('aria-label', '최근 추가 요약');
   bar.appendChild(icon(ICONS.sparkles, 'gnb-sum__icon'));
   var plus = sm.capped ? '+' : '';
-  var txt = el('span', 'gnb-sum__txt');
-  var a = el('strong', null, '24시간 ' + fmtN(sm.h24) + plus + '권');
-  txt.appendChild(a);
-  txt.appendChild(el('span', 'gnb-sum__dot', '·'));
-  txt.appendChild(el('span', null, '7일 ' + fmtN(sm.d7) + plus + '권'));
+  var txt = el('div', 'gnb-sum__txt');
+  [['24h', '24시간 ' + fmtN(sm.h24) + plus + '권'], ['7d', '7일 ' + fmtN(sm.d7) + plus + '권']].forEach(function (it, i) {
+    if (i) txt.appendChild(el('span', 'gnb-sum__dot', '·'));
+    var b = el('button', 'gnb-sum__basis' + (basis === it[0] ? ' on' : ''), it[1]);
+    b.type = 'button';
+    b.setAttribute('aria-pressed', basis === it[0] ? 'true' : 'false');
+    b.title = it[0] === '24h' ? '그룹별 숫자를 최근 24시간 기준으로' : '그룹별 숫자를 최근 7일 기준으로';
+    if (it[0] === '24h' && !(Number(sm.h24) > 0)) b.disabled = true;
+    b.addEventListener('click', function () {
+      if (basis === it[0]) return;
+      sumBasis = it[0];
+      store('sum.basis', it[0]);
+      var fresh = el('div');
+      renderSummary(fresh);
+      if (fresh.firstChild) bar.replaceWith(fresh.firstChild);
+    });
+    txt.appendChild(b);
+  });
   bar.appendChild(txt);
-  var units = (sm.units || []).slice();
-  var use24 = Number(sm.h24) > 0;
-  units = units.filter(function (u) { return Number(use24 ? u.h24 : u.d7) > 0; });
-  units.sort(function (x, y) { return (Number(y.h24) - Number(x.h24)) || (Number(y.d7) - Number(x.d7)); });
-  var top = units.slice(0, 3), rest = units.slice(3);
-  if (top.length) {
+  var use24 = basis === '24h';
+  var units = (sm.units || []).filter(function (u) { return Number(use24 ? u.h24 : u.d7) > 0; });
+  units.sort(function (x, y) {
+    return use24 ? ((Number(y.h24) - Number(x.h24)) || (Number(y.d7) - Number(x.d7)))
+                 : ((Number(y.d7) - Number(x.d7)) || (Number(y.h24) - Number(x.h24)));
+  });
+  if (units.length) {
     var chips = el('div', 'gnb-sum__chips');
-    top.forEach(function (u) {
+    units.forEach(function (u) {
       var b = el('button', 'gnb-sum__chip');
       b.type = 'button';
       b.appendChild(el('span', null, u.name));
@@ -1564,14 +1585,9 @@ function renderSummary() {
       b.addEventListener('click', function () { focusGroup(u.key); });
       chips.appendChild(b);
     });
-    if (rest.length) {
-      var more = el('span', 'gnb-sum__more', '외 ' + rest.length + '개');
-      more.title = rest.map(function (u) { return u.name + ' +' + fmtN(use24 ? u.h24 : u.d7); }).join(', ');
-      chips.appendChild(more);
-    }
     bar.appendChild(chips);
   }
-  root.appendChild(bar);
+  (holder || root).appendChild(bar);
 }
 
 // ====================================================================== 오늘의 한 권
@@ -1589,15 +1605,23 @@ function pickCandidates() {
   out.sort(function (x, y) { return (x.score - y.score) || (x.book.id - y.book.id); });
   return out;
 }
+// 들어올 때마다(새로고침·재접속) 다른 책. 자동 새로고침 때는 그대로, '다른 책'은 다음 후보로.
+var pickStart = Math.floor(Math.random() * 1e9);
+var pickOff = 0;
+var pickLast = store('pick.last.' + (items && items[0] && items[0].db_type || 'general'));
 function renderPick(holder) {
   if (!feature('pick') || !data.meta.pick_seed) return;
   var day = String(data.meta.pick_day || '');
   if (store('pick.hide.' + dbType()) === day) return;
   var list = pickCandidates();
   if (!list.length) return;
-  var offKey = 'pick.off.' + dbType() + '.' + day;
-  var off = parseInt(store(offKey) || '0', 10) || 0;
-  var c = list[((off % list.length) + list.length) % list.length];
+  var idx = (pickStart + pickOff) % list.length;
+  if (list.length > 1 && pickOff === 0 && String(list[idx].book.id) === String(pickLast)) {
+    pickOff = 1;  // 바로 전에 본 책이면 다음 후보로
+    idx = (pickStart + pickOff) % list.length;
+  }
+  var c = list[idx];
+  store('pick.last.' + dbType(), String(c.book.id));
   var book = c.book, group = c.group;
 
   var sec = el('section', 'gnb-pick');
@@ -1648,7 +1672,7 @@ function renderPick(holder) {
     other.appendChild(icon(ICONS.shuffle));
     other.appendChild(el('span', null, '다른 책'));
     other.addEventListener('click', function () {
-      store(offKey, String(off + 1));
+      pickOff += 1;
       var fresh = el('div');
       renderPick(fresh);
       if (fresh.firstChild) sec.replaceWith(fresh.firstChild); else sec.remove();
