@@ -32,6 +32,7 @@ UNGROUPED_KEY = "__ungrouped__"
 UNGROUPED_NAMES = {"미분류", "ungrouped", "기타"}
 COUNT_CAP = 5000            # 요약 바: 카테고리당 최근 7일 최대 N행만 센다 (넘으면 "5,000+")
 SCAN_WINDOW = 1000          # 그룹당 최근 N권 안에서 시리즈 대표를 고른다 (코어와 같은 기본값)
+ROW_ORDERS = {"manual": "설정한 순서", "recent": "새 책이 최근에 들어온 줄부터"}
 MAX_CAP = 1000              # 그룹당 최대 권수 상한 (홈 로딩 속도 보호)
 ZERO_CAP = 300              # 이전 버전에서 "0 = 제한 없음"으로 저장해 둔 값은 이 상한으로 바꿔 읽는다
 DEFAULT_DAYS = 7            # 기간 기준의 기본값 (코어 NEW 배지 기간과 같음)
@@ -250,6 +251,8 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
     config_schema = [
         {"key": "LAYOUT", "label": "배치", "type": "select", "default": "rows",
          "options": [{"value": k, "label": v} for k, v in LAYOUTS.items()]},
+        {"key": "ROW_ORDER", "label": "줄 순서", "type": "select", "default": "manual",
+         "options": [{"value": k, "label": v} for k, v in ROW_ORDERS.items()]},
         {"key": "DEFAULT_STYLE", "label": "기본 스타일", "type": "select", "default": "row",
          "options": [{"value": k, "label": v} for k, v in STYLES.items()]},
         {"key": "GROUP_LAYOUT", "label": "그룹 표시/순서/스타일(JSON)", "type": "text", "default": ""},
@@ -731,11 +734,15 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
 
         layout = prefs.get("layout") if prefs.get("layout") in LAYOUTS else (
             cfg.get("LAYOUT") if cfg.get("LAYOUT") in LAYOUTS else "rows")
+        row_order = prefs.get("row_order") if prefs.get("row_order") in ROW_ORDERS else (
+            cfg.get("ROW_ORDER") if cfg.get("ROW_ORDER") in ROW_ORDERS else "manual")
         meta = {
             "type": "meta",
             "db_type": db_type,
             "is_admin": role == "admin",
             "layout": layout,
+            "row_order": row_order,
+            "row_orders": ROW_ORDERS,
             "allow_prefs": allow_prefs and user_id is not None,
             "show_progress": _to_bool(cfg.get("SHOW_PROGRESS"), True),
             "per_group": per_group,
@@ -764,7 +771,7 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         self._apply_user_state(db_type, items, user_id, role, cfg, prefs, per_group)
         meta["sig"] = _hash([[g["key"], g["style"], [(b["id"], b.get("is_favorite"), b.get("progress"))
                                                         for b in g["books"]]] for g in items[1:]] +
-                            [layout, meta.get("summary"), meta.get("pick_day"), meta.get("features")])
+                            [layout, row_order, meta.get("summary"), meta.get("pick_day"), meta.get("features")])
         return {"success": True, "items": items}
 
     # ================================================================ 공유 캐시 (메모리 + Redis)
@@ -1437,6 +1444,8 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
             out["styles"] = styles
         if str(raw.get("layout") or "") in LAYOUTS:
             out["layout"] = str(raw["layout"])
+        if str(raw.get("row_order") or "") in ROW_ORDERS:
+            out["row_order"] = str(raw["row_order"])
         if raw.get("hide_read") is not None and raw.get("hide_read") != "":
             out["hide_read"] = _to_bool(raw.get("hide_read"))
         return out

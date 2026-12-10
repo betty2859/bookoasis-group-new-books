@@ -119,6 +119,14 @@ CREATE INDEX IF NOT EXISTS idx_books_library_created ON media_general.books (lib
 CREATE INDEX IF NOT EXISTS idx_books_library_created ON media_adult.books (library_id, created_at);
 ```
 
+## 줄 순서 자동 정렬 (v0.7.3+)
+
+관리자 설정 → 표시 방식 → **줄 순서**에서 고릅니다 (사용자는 '내 홈 설정'에서 따로 고를 수 있음).
+
+- **설정한 순서** (기본): 그룹·카테고리 목록에서 정한 순서 그대로
+- **새 책이 최근에 들어온 줄부터**: 줄마다 가장 최근에 추가된 책 시각으로 정렬 (새 책 없는 줄은 뒤로)
+- 순서는 홈에 들어올 때(새로고침·재접속) 정하고, 열어 둔 화면의 자동 새로고침 때는 유지합니다 — 보던 줄이 갑자기 움직이지 않게.
+
 ## 홈 부가 기능 (v0.7.0+)
 
 관리자 설정 → **홈 부가 기능**에서 하나씩 켜고 끌 수 있습니다 (기본: 모두 켜짐).

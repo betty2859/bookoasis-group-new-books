@@ -1495,6 +1495,20 @@ function buildPrefsPanel(close) {
   laySel.value = prefs.layout || '';
   lay.appendChild(laySel);
   row.appendChild(lay);
+  var ord = el('label');
+  ord.appendChild(el('span', null, '줄 순서'));
+  var ordSel = el('select');
+  var q0 = el('option', null, '기본 (관리자 설정)');
+  q0.value = '';
+  ordSel.appendChild(q0);
+  Object.keys(meta.row_orders || {}).forEach(function (k) {
+    var o = el('option', null, meta.row_orders[k]);
+    o.value = k;
+    ordSel.appendChild(o);
+  });
+  ordSel.value = prefs.row_order || '';
+  ord.appendChild(ordSel);
+  row.appendChild(ord);
   if (isBookSession()) {
     var hr = el('label');
     var hcb = el('input');
@@ -1522,6 +1536,7 @@ function buildPrefsPanel(close) {
   save.addEventListener('click', function () {
     var next = { hidden: Array.from(hidden), order: order.slice(), styles: styles };
     if (laySel.value) next.layout = laySel.value;
+    if (ordSel.value) next.row_order = ordSel.value;
     if (hcb) next.hide_read = hcb.checked;
     msg.textContent = '저장하는 중…';
     savePrefs(next);
@@ -1730,6 +1745,26 @@ function load(list) {
   data.groups = arr.filter(function (x) { return x && (x.type === 'group' || (!x.type && Array.isArray(x.books))); })
     .map(function (g) { g.books = Array.isArray(g.books) ? g.books : []; g.key = String(g.key || g.group_name || ''); return g; });
 }
+// 줄 순서 '최근 추가 순': 줄마다 가장 최근에 들어온 책 시각으로 정렬 (새 책 없는 줄은 뒤, 같으면 원래 순서).
+// 화면을 연 동안 자동 새로고침으로 줄이 뒤바뀌면 보던 위치가 흔들리므로, 순서는 들어올 때(새로고침·재접속) 정하고 유지한다.
+var frozenOrder = null;
+function latestAt(g) {
+  var best = '';
+  (g.books || []).forEach(function (b) { var t = String(b.created_at || ''); if (t > best) best = t; });
+  return best;
+}
+function orderedGroups(groups) {
+  if (data.meta.row_order !== 'recent') { frozenOrder = null; return groups; }
+  if (!frozenOrder) {
+    frozenOrder = groups.map(function (g, i) { return { key: g.key, t: latestAt(g), i: i }; })
+      .sort(function (a, b) { return a.t === b.t ? a.i - b.i : (a.t < b.t ? 1 : -1); })
+      .map(function (x) { return x.key; });
+  }
+  var pos = {};
+  frozenOrder.forEach(function (k, i) { pos[k] = i; });
+  return groups.map(function (g, i) { return { g: g, p: pos[g.key] !== undefined ? pos[g.key] : frozenOrder.length + i }; })
+    .sort(function (a, b) { return a.p - b.p; }).map(function (x) { return x.g; });
+}
 var restoreView = null;
 function render(keep) {
   restoreView = keep || null;
@@ -1739,7 +1774,7 @@ function render(keep) {
   favButtons = [];
   hidePreview();
   root.replaceChildren();
-  var groups = data.groups;
+  var groups = orderedGroups(data.groups);
   renderSummary();
   if (groups.length) renderPick();
   if (!groups.length) {
