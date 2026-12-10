@@ -534,16 +534,18 @@ function ensurePvStyle() {
   var st = document.createElement('style');
   st.id = 'gnb-pv-style';
   st.textContent =
-    '.gnb-pv{position:fixed;z-index:10050;width:280px;box-sizing:border-box;padding:12px 14px;border-radius:10px;' +
+    '.gnb-pv{position:fixed;z-index:10050;width:300px;box-sizing:border-box;padding:12px 14px;border-radius:10px;' +
     'background:var(--app-bg-elevated,var(--app-bg-card,#1f2937));border:1px solid var(--app-border,#374151);' +
     'color:var(--app-text-primary,#e5e7eb);box-shadow:0 10px 30px rgba(0,0,0,.35);font-size:13px;line-height:1.5;' +
     'pointer-events:none;opacity:0;transform:translateY(4px);transition:opacity .12s ease,transform .12s ease}' +
     '.gnb-pv.on{opacity:1;transform:none}' +
-    '.gnb-pv__t{font-weight:600;font-size:14px;margin-bottom:2px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:keep-all}' +
-    '.gnb-pv__m{color:var(--app-text-secondary,#d1d5db);font-size:12px}' +
-    '.gnb-pv__l{color:var(--app-text-muted,#9ca3af);font-size:12px}' +
-    '.gnb-pv__s{margin-top:6px;padding-top:6px;border-top:1px solid var(--app-border,#374151);color:var(--app-text-secondary,#d1d5db);' +
-    'font-size:12px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical}' +
+    '.gnb-pv__t{font-weight:700;font-size:14px;line-height:1.4;margin-bottom:8px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:keep-all}' +
+    '.gnb-pv__g{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:14px;row-gap:3px;font-size:12.5px;line-height:1.45}' +
+    '.gnb-pv__k{color:var(--app-text-muted,#9ca3af);white-space:nowrap}' +
+    '.gnb-pv__v{color:var(--app-text-primary,#e5e7eb);font-weight:600;overflow-wrap:anywhere;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}' +
+    '.gnb-pv__v.is-loading{color:var(--app-text-muted,#9ca3af);font-weight:400}' +
+    '.gnb-pv__s{margin-top:8px;padding-top:8px;border-top:1px solid var(--app-border,#374151);color:var(--app-text-secondary,#d1d5db);' +
+    'font-size:12px;line-height:1.55;overflow:hidden;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical}' +
     '@media (prefers-reduced-motion:reduce){.gnb-pv{transition:none}}';
   document.head.appendChild(st);
 }
@@ -578,6 +580,13 @@ function placePreview(card) {
   PV.el.style.left = Math.round(left) + 'px';
   PV.el.style.top = Math.round(top) + 'px';
 }
+function pvRow(grid, key, value, cls) {
+  var k = el('div', 'gnb-pv__k', key);
+  var v = el('div', 'gnb-pv__v' + (cls ? ' ' + cls : ''), value);
+  grid.appendChild(k);
+  grid.appendChild(v);
+  return { k: k, v: v };
+}
 function showPreview(card, book, group) {
   if (!card.isConnected || motion > 0 || floating || !previewOn()) return;
   hidePreview();
@@ -587,14 +596,21 @@ function showPreview(card, book, group) {
   box.className = 'gnb-pv';
   box.setAttribute('role', 'tooltip');
   box.appendChild(el('div', 'gnb-pv__t', label(book)));
-  var where = [book.category || (group && group.group_name) || '', relDay(book.created_at)].filter(Boolean).join(' · ');
-  if (where) box.appendChild(el('div', 'gnb-pv__m', where));
-  var facts = bookFacts(book, group);
+  var grid = el('div', 'gnb-pv__g');
+  // 저자·출판사·장르는 서버에서 받아 채운다 (먼저 자리만)
+  var author = isBookSession() ? pvRow(grid, '저자', '불러오는 중…', 'is-loading') : null;
+  var cat = book.category || (group && group.group_name) || '';
+  if (cat) pvRow(grid, '카테고리', cat);
+  var day = String(book.created_at || '').slice(0, 10);
+  if (day) pvRow(grid, '추가일', day + (relDay(book.created_at) ? ' (' + relDay(book.created_at).replace(' 추가', '') + ')' : ''));
+  var fmt = String(book.file_format || '').trim();
+  if (fmt && isBookSession()) pvRow(grid, '포맷', fmt.toUpperCase());
+  var pages = Number(book.total_pages) || 0;
+  if (pages > 0 && isBookSession() && fmt.toLowerCase() !== 'epub') pvRow(grid, '쪽수', fmtN(pages) + '쪽');
+  if (Number(book.series_total) > 1) pvRow(grid, '시리즈', fmtN(book.series_total) + '권');
   var rs = readState(book);
-  if (rs) facts.push(rs);
-  if (facts.length) box.appendChild(el('div', 'gnb-pv__m', facts.join(' · ')));
-  var extra = el('div', 'gnb-pv__l', isBookSession() ? '정보 불러오는 중…' : '');
-  if (isBookSession()) box.appendChild(extra);
+  if (rs) pvRow(grid, '읽음', rs);
+  box.appendChild(grid);
   document.body.appendChild(box);
   PV.el = box;
   placePreview(card);
@@ -602,8 +618,17 @@ function showPreview(card, book, group) {
   if (!isBookSession()) return;
   fetchPreview(book).then(function (info) {
     if (PV.el !== box) return;
-    var who = info ? [info.author, info.publisher, info.genre].filter(Boolean).join(' · ') : '';
-    if (who) { extra.className = 'gnb-pv__m'; extra.textContent = who; } else { extra.remove(); }
+    if (info && info.author) {
+      author.v.className = 'gnb-pv__v';
+      author.v.textContent = info.author;
+    } else { author.k.remove(); author.v.remove(); }
+    var anchor = author && author.v.isConnected ? author.v.nextSibling : grid.firstChild;
+    [['출판사', info && info.publisher], ['장르', info && info.genre]].forEach(function (it) {
+      if (!it[1]) return;
+      var k = el('div', 'gnb-pv__k', it[0]), v = el('div', 'gnb-pv__v', it[1]);
+      grid.insertBefore(k, anchor);
+      grid.insertBefore(v, anchor);
+    });
     if (info && info.summary) box.appendChild(el('div', 'gnb-pv__s', info.summary));
     placePreview(card);
   });
@@ -1108,23 +1133,19 @@ function relDay(created) {
 
 // ====================================================================== 그룹 한 줄 (제목 + 본문)
 // ---------- 줄 필터 칩 (마우스를 올리면 보임, 마우스 쓰는 화면에서만) ----------
-function filtersOn() { return feature('filters') && hoverCapable(); }
+function filtersOn() { return feature('filters'); }
 function filterKey(group) { return 'filter.' + dbType() + '.' + group.key; }
 function normFmt(b) { return String(b.file_format || '').trim().toUpperCase(); }
+// 전체 + 그 줄에 있는 도서 종류(형식) 전부 - 한 가지뿐이어도 보여 준다 (권수는 표시하지 않음)
 function filterOptions(group) {
-  if (!filtersOn()) return null;
+  if (!filtersOn() || !isBookSession()) return null;
   var books = group.books || [];
-  if (books.length < 2) return null;
-  var opts = [{ v: 'all', l: '전체' }];
-  if (isBookSession() && books.some(function (b) { return Number(b.is_read) === 1; }) &&
-      books.some(function (b) { return Number(b.is_read) !== 1; })) opts.push({ v: 'unread', l: '안 읽음' });
-  if (isBookSession()) {
-    var cnt = {};
-    books.forEach(function (b) { var f = normFmt(b); if (f) cnt[f] = (cnt[f] || 0) + 1; });
-    var fmts = Object.keys(cnt).sort(function (a, b) { return cnt[b] - cnt[a]; });
-    if (fmts.length >= 2) fmts.slice(0, 5).forEach(function (f) { opts.push({ v: 'fmt:' + f, l: f }); });
-  }
-  return opts.length > 1 ? opts : null;
+  if (!books.length) return null;
+  var cnt = {};
+  books.forEach(function (b) { var f = normFmt(b); if (f) cnt[f] = (cnt[f] || 0) + 1; });
+  var fmts = Object.keys(cnt).sort(function (a, b) { return (cnt[b] - cnt[a]) || (a < b ? -1 : 1); });
+  if (!fmts.length) return null;
+  return [{ v: 'all', l: '전체' }].concat(fmts.map(function (f) { return { v: 'fmt:' + f, l: f }; }));
 }
 function currentFilter(group, opts) {
   opts = opts || filterOptions(group);

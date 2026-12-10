@@ -271,7 +271,7 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
         {"key": "ALLOW_USER_PREFS", "label": "사용자별 '내 홈 설정' 허용", "type": "checkbox", "default": True},
         {"key": "SUMMARY_BAR", "label": "맨 위 요약 바 (24시간·7일 추가 권수)", "type": "checkbox", "default": True},
         {"key": "HOVER_PREVIEW", "label": "표지에 마우스를 올리면 간단 정보", "type": "checkbox", "default": True},
-        {"key": "ROW_FILTERS", "label": "줄에 마우스를 올리면 필터 칩", "type": "checkbox", "default": True},
+        {"key": "ROW_FILTERS", "label": "줄 제목 옆 도서 종류 칩", "type": "checkbox", "default": True},
         {"key": "DAILY_PICK", "label": "오늘의 한 권", "type": "checkbox", "default": True},
         {"key": "RATING_FILTER", "label": "내 등급보다 높은 책은 홈에서 숨기기", "type": "checkbox", "default": True},
         {"key": "CACHE_TTL", "label": "자동 갱신 간격(초)", "type": "number", "default": 300},
