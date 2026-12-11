@@ -285,13 +285,12 @@ class GroupNewBooksMetadataProvider(BaseMetadataProvider):
     home_widget = {
         "title": "그룹별 신규 추가 도서",
         "subtitle": "사이드바 그룹마다 최근 추가된 도서",
-        "provider": "group_new_books",
         "icon": "fa-solid fa-layer-group",
         "order": 35,          # 코어 '신규 추가 도서'(30) 바로 뒤
         "limit": 20,
         "sessions": "all",
         "layout": "full",
-        "frame": "none",      # BookOasis 2.9.4+
+        "frame": "none",      # 가이드 §5-1 '테두리 (frame, BookOasis 2.9.4+)' - 코어 제목줄 없이 내용만 표시
     }
 
     # 환경설정 → 플러그인 설정의 "업데이트" 버튼: GitHub의 VERSION이 더 높을 때만 아래 파일들을 받아 교체한다
